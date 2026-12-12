@@ -28,7 +28,8 @@ import {
   Globe,
   Sun,
   Moon,
-  Leaf
+  Leaf,
+  KeyRound
 } from "lucide-react";
 import { User, LanguageMode, ThemeMode } from "../types";
 import farmerSowingRainImg from "../assets/images/farmer_sowing_rain_1786221231480.jpg";
@@ -57,93 +58,34 @@ export const OpeningLandingPage: React.FC<OpeningLandingPageProps> = ({
 }) => {
   const isBn = lang === "BN";
   const [activeNewsCategory, setActiveNewsCategory] = useState<"ALL" | "MILESTONES" | "TECH" | "POLICY">("ALL");
-  const [currentTickerIndex, setCurrentTickerIndex] = useState(0);
 
-  // Selected persona for inline PIN entry
-  const [selectedPersonaId, setSelectedPersonaId] = useState<number | null>(null);
-  const [inlinePin, setInlinePin] = useState("");
-  const [pinError, setPinError] = useState("");
-  const [isVerifying, setIsVerifying] = useState(false);
+  // Live Bangladeshi Agricultural News Wire & Dhaka Weather State
+  const [liveNewsWire, setLiveNewsWire] = useState<Array<{ title: string; source: string; link: string; pubDate: string }>>([]);
+  const [liveWeatherPill, setLiveWeatherPill] = useState<string | null>(null);
 
-  // Featured 4 Primary Agricultural Personnel
-  const featuredPeople = [
-    {
-      id: 101,
-      name: "Abul Hasan Miah",
-      nameBn: "আবুল হাসান মিয়া",
-      role: "FARMER" as const,
-      roleDisplay: "PRODUCER",
-      roleLabel: isBn ? "ক্ষুদ্র প্রান্তিক চাষী (প্রডিউসার)" : "Smallholder Farmer / Producer",
-      district: "Gabtali, Bogura",
-      badge: "🌾 3.2 Acre Paddy & Mustard",
-      avatar: "👨‍🌾",
-      pin: "1234",
-      skills: [
-        isBn ? "বোরো ও আমন ধান আবাদ" : "Boro & Aman Rice Cultivation",
-        isBn ? "AI রোগ নির্ণয় ও লজিস্টিকস" : "AI Pathology & Collective Freight",
-        isBn ? "এসক্রো পেমেন্টে শস্য বিক্রয়" : "Direct Escrow Fair-Price Selling"
-      ],
-      bgGradient: "from-emerald-950/60 to-emerald-900/30",
-      accentColor: "emerald"
-    },
-    {
-      id: 201,
-      name: "Sabbir Ahmed",
-      nameBn: "সাব্বির আহমেদ",
-      role: "BUYER" as const,
-      roleDisplay: "BUYER",
-      roleLabel: isBn ? "পাইকারি সুপারস্টোর বায়িং অফিসার" : "Wholesale Superstore Procurement Buyer",
-      district: "Agora Superstores HQ, Dhaka",
-      badge: "🏢 Institutional Buyer",
-      avatar: "👔",
-      pin: "2345",
-      skills: [
-        isBn ? "বাল্ক শস্য ক্রয় চুক্তি" : "Bulk Crop Procurement Contracts",
-        isBn ? "স্মার্ট এসক্রো ফান্ড ডিপোজিট" : "Digital Escrow Vault Deposits",
-        isBn ? "গ্রেড 'এ' সার্টিফাইড শস্য রসিদ" : "DAE Grade-A Verified Intake"
-      ],
-      bgGradient: "from-amber-950/60 to-orange-900/30",
-      accentColor: "amber"
-    },
-    {
-      id: 301,
-      name: "Dr. Rafiqul Rahman",
-      nameBn: "ড. রফিকুল রহমান",
-      role: "AGRI_OFFICER" as const,
-      roleDisplay: "OFFICER",
-      roleLabel: isBn ? "কৃষি সম্প্রসারণ কর্মকর্তা ও উদ্ভিদ বিশেষজ্ঞ" : "DAE Agronomist & Crop Doctor",
-      district: "DAE Rajshahi Regional Division",
-      badge: "🔬 Gov-Certified Plant Pathologist",
-      avatar: "👨‍⚕️",
-      pin: "3456",
-      skills: [
-        isBn ? "শস্যমান গ্রেডিং ও ডিজিটাল সিল" : "Official Crop Quality Grading & Seal",
-        isBn ? "টেলি-মেডিসিন ও প্রেসক্রিপশন" : "Crop Tele-Prescriptions & Diagnosis",
-        isBn ? "পোকা ও রোগবালাই প্রতিরোধ" : "Regional Pest Outbreak Alerts"
-      ],
-      bgGradient: "from-blue-950/60 to-sky-900/30",
-      accentColor: "sky"
-    },
-    {
-      id: 401,
-      name: "Agent Khorshed Alam",
-      nameBn: "এজেন্ট খোরশেদ আলম",
-      role: "AGENT" as const,
-      roleDisplay: "AGENT",
-      roleLabel: isBn ? "উপজেলা ফ্রেইট ও সংগ্রাহক এজেন্ট" : "Upazila Aggregation Hub Agent",
-      district: "Bogura Regional Grain Terminal",
-      badge: "📦 Logistics Coordinator",
-      avatar: "🚚",
-      pin: "4567",
-      skills: [
-        isBn ? "সম্মিলিত ট্রাক পুলিং" : "Collective Truck Pooling & Route Mgmt",
-        isBn ? "ওয়েব্রিজ ডিজিটাল ওজন যাচাই" : "Certified Digital Weighment Gate",
-        isBn ? "কোল্ড-স্টোরেজ লট ট্র্যাকিং" : "Cold-Storage Lot Allocation"
-      ],
-      bgGradient: "from-purple-950/60 to-violet-900/30",
-      accentColor: "purple"
-    }
-  ];
+  useEffect(() => {
+    let active = true;
+    const fetchLiveAgriWire = async () => {
+      try {
+        const res = await fetch(`/api/agri-news-wire?lang=${lang}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active) return;
+        if (Array.isArray(data.articles) && data.articles.length > 0) {
+          setLiveNewsWire(data.articles);
+        }
+        if (typeof data.liveWeatherPill === "string" && data.liveWeatherPill.trim()) {
+          setLiveWeatherPill(data.liveWeatherPill);
+        }
+      } catch {
+        // Silent fallback to curated static highlights when offline
+      }
+    };
+    fetchLiveAgriWire();
+    return () => {
+      active = false;
+    };
+  }, [lang]);
 
   // News Statements from Leading Publications & Official Government Statements
   const newsStatements = [
@@ -224,42 +166,9 @@ export const OpeningLandingPage: React.FC<OpeningLandingPageProps> = ({
     }
   ];
 
-  // Auto rotate top ticker
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentTickerIndex(prev => (prev + 1) % newsStatements.length);
-    }, 6000);
-    return () => clearInterval(timer);
-  }, [newsStatements.length]);
-
   const filteredNews = activeNewsCategory === "ALL" 
     ? newsStatements 
     : newsStatements.filter(n => n.category === activeNewsCategory);
-
-  const handleQuickLogin = (person: typeof featuredPeople[0]) => {
-    const dbUser = users.find(u => u.user_id === person.id) || {
-      user_id: person.id,
-      name: person.name,
-      role: person.role,
-      upazila_district: person.district,
-      phone_number: "+8801999888777",
-      joined_date: "2024-01-10T10:00:00Z"
-    };
-    onSelectUser(dbUser as User);
-  };
-
-  const handleInlinePinSubmit = (person: typeof featuredPeople[0]) => {
-    if (inlinePin === person.pin) {
-      setIsVerifying(true);
-      setPinError("");
-      setTimeout(() => {
-        setIsVerifying(false);
-        handleQuickLogin(person);
-      }, 400);
-    } else {
-      setPinError(isBn ? `ভুল পিন! সঠিক পিন: ${person.pin}` : `Incorrect PIN! Correct PIN is: ${person.pin}`);
-    }
-  };
 
   return (
     <div 
@@ -274,38 +183,134 @@ export const OpeningLandingPage: React.FC<OpeningLandingPageProps> = ({
       <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-emerald-900/30 rounded-full blur-[140px] pointer-events-none" />
       <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] bg-[#F97316]/15 rounded-full blur-[140px] pointer-events-none" />
 
-      {/* --- LIVE BREAKING NEWS TICKER HEADER --- */}
-      <div className="bg-black/60 backdrop-blur-md border-b border-white/10 px-4 py-2.5">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2 overflow-hidden w-full sm:w-auto">
-            <span className="flex items-center gap-1 bg-red-600 text-white font-black text-[10px] px-2.5 py-0.5 rounded-full uppercase tracking-wider shrink-0 animate-pulse">
-              <Newspaper className="w-3 h-3" />
-              {isBn ? "কৃষি সংবাদ ও বার্তা" : "BD Agri News Wire"}
-            </span>
-            <div className="text-emerald-200 font-medium truncate flex items-center gap-1.5">
-              <span className="text-amber-400 font-bold">[{isBn ? newsStatements[currentTickerIndex].sourceBn : newsStatements[currentTickerIndex].source}]:</span>
-              <span>{isBn ? newsStatements[currentTickerIndex].headlineBn : newsStatements[currentTickerIndex].headline}</span>
+      {/* --- 2-BAR LIVE MARQUEE HEADER SYSTEM --- */}
+      <div className="bg-black/75 backdrop-blur-md border-b border-white/10">
+        {/* BAR 1: SEASONAL STATUS, AGRI-HIGHLIGHTS MARQUEE & LANGUAGE CONTROLS */}
+        <div className="border-b border-white/10 bg-emerald-950/60 px-4 py-1.5">
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 text-[11px]">
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="flex items-center gap-1.5 text-sky-300 bg-white/10 px-2.5 py-0.5 rounded-full border border-white/15 font-bold">
+                <CloudRain className="w-3.5 h-3.5 text-sky-400" />
+                <span>{isBn ? "বর্ষা ও আমন বীজ বপন মৌসুম" : "Monsoon Rice Sowing Active"}</span>
+              </span>
+            </div>
+
+            {/* Bar 1 Continuous Marquee Track */}
+            <div className="flex-1 overflow-hidden marquee-wrapper relative">
+              <div className="animate-marquee-slow items-center gap-8 text-gray-200 font-semibold whitespace-nowrap">
+                {[0, 1].map((dup) => (
+                  <div key={dup} className="flex items-center gap-8 pr-8">
+                    {liveWeatherPill && (
+                      <span className="text-sky-200 font-bold">
+                        🌡️ {liveWeatherPill}
+                      </span>
+                    )}
+                    <span className="text-amber-300 font-bold">
+                      📰 {isBn ? "লাইভ সংবাদ সূত্র: প্রথম আলো • দ্য ডেইলি স্টার • ঢাকা ট্রিবিউন • বাসস (BSS)" : "Live Sources: Prothom Alo • The Daily Star • Dhaka Tribune • BSS News"}
+                    </span>
+                    <span className="text-emerald-300">
+                      🌾 {isBn ? "বিশ্বে ৩য় শীর্ষ ধান উৎপাদক (৪০.২ মিলিয়ন মে.টন)" : "World #3 Rice Harvest (40.2M MT)"}
+                    </span>
+                    <span className="text-amber-200">
+                      📈 {isBn ? "জাতীয় জিডিপিতে কৃষির অবদান ১১.৬%" : "11.6% National GDP Contribution ($50B+ Sector)"}
+                    </span>
+                    <span className="text-sky-300">
+                      🛡️ {isBn ? "ডিজিটাল এসক্রো ব্যবস্থায় কৃষকের আয় +২২% বৃদ্ধি" : "+22% Smallholder Profit via Direct Escrow Trade"}
+                    </span>
+                    <span className="text-emerald-200">
+                      🚜 {isBn ? "১ কোটি ৬৫ লাখ নিবন্ধিত কৃষক পরিবার" : "16.5M+ Registered Agrarian Households"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {onToggleLang && (
+                <button
+                  onClick={onToggleLang}
+                  className="flex items-center gap-1 px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-400/30 rounded-xl text-[11px] font-black cursor-pointer transition-all"
+                  title="Toggle Language"
+                >
+                  <Globe className="w-3 h-3 text-emerald-400" />
+                  <span>{lang === "EN" ? "বাংলা (BN)" : "English (EN)"}</span>
+                </button>
+              )}
+              <button
+                id="home-top-right-login-btn"
+                onClick={() => onOpenLoginModal()}
+                className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-amber-500 to-[#F97316] hover:from-amber-400 hover:to-orange-500 text-white border border-amber-300/40 rounded-xl text-[11px] font-black cursor-pointer transition-all shadow-md"
+                title={isBn ? "পোর্টাল লগইন" : "Open Role Login Page"}
+              >
+                <KeyRound className="w-3 h-3 text-white" />
+                <span>{isBn ? "লগইন" : "Login"}</span>
+              </button>
             </div>
           </div>
+        </div>
 
-          <div className="flex items-center gap-3 shrink-0 text-[11px] text-gray-300 font-medium">
-            <span className="flex items-center gap-1 text-sky-300 bg-white/5 px-2.5 py-0.5 rounded-full border border-white/10">
-              <CloudRain className="w-3.5 h-3.5 text-sky-400" />
-              <span>{isBn ? "বর্ষা ও আমন বীজ বপন মৌসুম" : "Monsoon Rice Sowing Active"}</span>
+        {/* BAR 2: BREAKING BD AGRI NEWS WIRE CONTINUOUS MARQUEE */}
+        <div className="px-4 py-2 bg-black/50">
+          <div className="max-w-7xl mx-auto flex items-center gap-3 text-xs">
+            <span className="flex items-center gap-1.5 bg-red-600 text-white font-black text-[10px] px-3 py-1 rounded-full uppercase tracking-wider shrink-0 shadow-sm">
+              <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+              <Newspaper className="w-3 h-3" />
+              <span>{isBn ? "লাইভ কৃষি সংবাদ" : "Live BD Agri Wire"}</span>
             </span>
-            <span className="hidden md:inline text-gray-400">|</span>
-            <span className="text-amber-400 font-bold hidden md:inline">🌾 {isBn ? "বিশ্বে ৩য় শীর্ষ ধান উৎপাদক" : "World #3 Rice Harvest"}</span>
-            
-            {onToggleLang && (
-              <button
-                onClick={onToggleLang}
-                className="flex items-center gap-1 px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-400/30 rounded-xl text-[11px] font-black cursor-pointer transition-all ml-1"
-                title="Toggle Language"
-              >
-                <Globe className="w-3 h-3 text-emerald-400" />
-                <span>{lang === "EN" ? "বাংলা (BN)" : "English (EN)"}</span>
-              </button>
-            )}
+
+            {/* Bar 2 Continuous Marquee Track */}
+            <div className="flex-1 overflow-hidden marquee-wrapper relative">
+              <div className="animate-marquee-left items-center gap-10 whitespace-nowrap">
+                {[0, 1].map((dup) => (
+                  <div key={dup} className="flex items-center gap-10 pr-10">
+                    {liveNewsWire.length > 0
+                      ? liveNewsWire.map((item, idx) => {
+                          const safeLink = item.link.startsWith("http") ? item.link : undefined;
+                          return (
+                            <div key={`${dup}-live-${idx}`} className="inline-flex items-center gap-2">
+                              <span className="text-amber-400 font-black">
+                                [{item.source}]:
+                              </span>
+                              {safeLink ? (
+                                <a
+                                  href={safeLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 text-emerald-100 hover:text-amber-200 hover:underline font-medium transition-colors"
+                                >
+                                  <span>{item.title}</span>
+                                  <ExternalLink className="w-3 h-3 text-emerald-300/80 shrink-0" />
+                                </a>
+                              ) : (
+                                <span className="text-emerald-100 font-medium">{item.title}</span>
+                              )}
+                              {item.pubDate && (
+                                <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/25 px-2 py-0.5 rounded-full">
+                                  {item.pubDate}
+                                </span>
+                              )}
+                              <span className="text-white/25 pl-4">•</span>
+                            </div>
+                          );
+                        })
+                      : newsStatements.map((item) => (
+                          <div key={`${dup}-${item.id}`} className="inline-flex items-center gap-2">
+                            <span className="text-amber-400 font-black">
+                              [{isBn ? item.sourceBn : item.source}]:
+                            </span>
+                            <span className="text-emerald-100 font-medium">
+                              {isBn ? item.headlineBn : item.headline}
+                            </span>
+                            <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/25 px-2 py-0.5 rounded-full">
+                              {item.impactMetric}
+                            </span>
+                            <span className="text-white/25 pl-4">•</span>
+                          </div>
+                        ))}
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -367,171 +372,6 @@ export const OpeningLandingPage: React.FC<OpeningLandingPageProps> = ({
               <MessageSquare className="w-4 h-4 text-sky-300" />
               <span>{isBn ? "💬 কৃষক ফোরাম ও সতর্কতা" : "💬 Community Pest Alerts"}</span>
             </button>
-
-            <button
-              onClick={() => onOpenLoginModal()}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-2xl text-xs font-black bg-gradient-to-r from-amber-500 to-[#F97316] text-white shadow-xl cursor-pointer transition-all border border-amber-300/30 hover:scale-105"
-            >
-              <span>🔑</span>
-              <span>{isBn ? "লগইন / ৪ ভূমিকা পোর্টাল" : "Login / 4 Roles Modal"}</span>
-            </button>
-          </div>
-        </section>
-
-        {/* --- 4 PERSONA CARDS (PRODUCER, BUYER, OFFICER, AGENT) --- */}
-        <section className="space-y-6">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 border-b border-white/10 pb-4">
-            <div className="space-y-1 text-center sm:text-left">
-              <div className="flex items-center justify-center sm:justify-start gap-2">
-                <span className="p-1.5 bg-[#F97316]/20 text-[#F97316] rounded-lg border border-[#F97316]/30 text-xs font-black">
-                  PORTAL ACCESS
-                </span>
-                <h2 className="text-xl sm:text-2xl font-black text-white">
-                  {isBn ? "🔑 ৪টি মূল কৃষি ভূমিকায় সরাসরি সেশন লগইন" : "🔑 4 Primary Agricultural Workstation Roles"}
-                </h2>
-              </div>
-              <p className="text-xs text-gray-300 font-medium">
-                {isBn 
-                  ? "যে কোনো একটি ভূমিকায় '⚡ সরাসরি লগইন' চাপুন অথবা পাসকোড পিন ব্যবহার করে সেশন শুরু করুন:"
-                  : "Click '⚡ Direct Log In' on any personnel card or enter designated PIN to enter the dashboard session:"}
-              </p>
-            </div>
-
-            <span className="text-[11px] text-emerald-300 bg-emerald-950/60 px-3.5 py-1.5 rounded-full border border-emerald-500/30 font-mono font-bold">
-              ✓ All 4 Workstation Roles Ready
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-            {featuredPeople.map((person) => {
-              const isSelected = selectedPersonaId === person.id;
-
-              return (
-                <div
-                  key={person.id}
-                  className={`bg-black/50 backdrop-blur-xl border-2 rounded-3xl p-6 transition-all duration-300 flex flex-col justify-between gap-5 relative overflow-hidden shadow-2xl group ${
-                    isSelected 
-                      ? "border-amber-400 ring-2 ring-amber-400/40 scale-[1.02]" 
-                      : "border-white/15 hover:border-emerald-400/50 hover:scale-[1.01]"
-                  }`}
-                >
-                  {/* Subtle Top Glow */}
-                  <div className={`absolute top-0 right-0 w-32 h-32 bg-gradient-to-br ${person.bgGradient} rounded-full blur-2xl pointer-events-none opacity-60 group-hover:opacity-100 transition-opacity`} />
-
-                  <div className="space-y-4 relative z-10">
-                    <div className="flex items-center justify-between">
-                      <span className="text-4xl p-2 bg-white/10 rounded-2xl shadow-inner group-hover:scale-110 transition-transform">
-                        {person.avatar}
-                      </span>
-                      <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full border bg-white/10 text-gray-200 border-white/15">
-                        {person.roleDisplay}
-                      </span>
-                    </div>
-
-                    <div className="space-y-1">
-                      <h3 className="text-lg font-black text-white group-hover:text-amber-400 transition-colors">
-                        {isBn ? person.nameBn : person.name}
-                      </h3>
-                      <p className="text-[11px] font-bold text-amber-300/90">{person.roleLabel}</p>
-                      <p className="text-[11px] text-gray-300 flex items-center gap-1 font-medium pt-0.5">
-                        <MapPin className="w-3.5 h-3.5 text-red-400 shrink-0" />
-                        <span>{person.district}</span>
-                      </p>
-                    </div>
-
-                    <div className="inline-block bg-white/5 border border-white/10 text-[10px] text-gray-200 px-2.5 py-1 rounded-xl font-medium">
-                      {person.badge}
-                    </div>
-
-                    <ul className="space-y-1.5 border-t border-white/10 pt-3">
-                      {person.skills.map((skill, idx) => (
-                        <li key={idx} className="text-[11px] text-gray-200 flex items-start gap-1.5 font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                          <span>{skill}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  {/* ACTION CONTROLS */}
-                  <div className="space-y-3 relative z-10 border-t border-white/10 pt-4">
-                    <div className="flex items-center justify-between text-[11px] font-mono px-1">
-                      <span className="text-gray-400 font-semibold">{isBn ? "নির্ধারিত পাসকোড:" : "Login PIN Key:"}</span>
-                      <span className="text-amber-400 font-black bg-amber-500/20 px-2.5 py-0.5 rounded-lg border border-amber-500/30">
-                        PIN {person.pin}
-                      </span>
-                    </div>
-
-                    {!isSelected ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          onClick={() => handleQuickLogin(person)}
-                          className="py-2.5 bg-white/10 hover:bg-emerald-600 text-white font-black text-xs rounded-xl cursor-pointer transition-all text-center border border-white/15 hover:border-emerald-400 shadow-sm"
-                          title="Instant 1-Click Login"
-                        >
-                          ⚡ {isBn ? "সরাসরি প্রবেশ" : "Direct Log In"}
-                        </button>
-                        <button
-                          onClick={() => {
-                            setSelectedPersonaId(person.id);
-                            setInlinePin("");
-                            setPinError("");
-                          }}
-                          className="py-2.5 bg-[#2D4F1E] hover:bg-[#3d6b28] text-white font-black text-xs rounded-xl shadow cursor-pointer transition-all text-center border border-emerald-500/40"
-                        >
-                          🔑 {isBn ? "পিন দিন" : "Enter PIN"}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="space-y-2 bg-black/60 p-3 rounded-2xl border border-amber-500/30 animate-fadeIn">
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="password"
-                            maxLength={4}
-                            placeholder="PIN"
-                            value={inlinePin}
-                            onChange={(e) => setInlinePin(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") handleInlinePinSubmit(person);
-                            }}
-                            className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-center text-sm font-mono font-bold tracking-widest text-amber-300 placeholder:text-gray-500 focus:outline-none focus:border-amber-400"
-                            autoFocus
-                          />
-                          <button
-                            onClick={() => handleInlinePinSubmit(person)}
-                            disabled={isVerifying}
-                            className="px-3.5 py-2 bg-amber-500 hover:bg-amber-600 text-black font-black text-xs rounded-xl cursor-pointer transition-all shrink-0 font-sans"
-                          >
-                            {isVerifying ? "..." : (isBn ? "যাচাই" : "Submit")}
-                          </button>
-                        </div>
-
-                        {pinError && (
-                          <p className="text-[10px] text-red-400 font-bold text-center">
-                            {pinError}
-                          </p>
-                        )}
-
-                        <div className="flex justify-between items-center text-[10px] text-gray-400 px-1">
-                          <button
-                            onClick={() => setSelectedPersonaId(null)}
-                            className="hover:text-white underline cursor-pointer"
-                          >
-                            {isBn ? "বাতিল" : "Cancel"}
-                          </button>
-                          <button
-                            onClick={() => setInlinePin(person.pin)}
-                            className="text-amber-400 hover:underline cursor-pointer font-mono font-bold"
-                          >
-                            {isBn ? "স্বয়ংক্রিয় পিন পূরণ" : `Auto-fill ${person.pin}`}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
           </div>
         </section>
 

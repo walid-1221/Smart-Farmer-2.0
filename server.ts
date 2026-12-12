@@ -15,12 +15,22 @@ app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
 // Initialize Google GenAI lazily
 let aiClient: GoogleGenAI | null = null;
+let ttsAiClient: GoogleGenAI | null = null;
+
+function getValidGeminiApiKey(): string | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || !apiKey.trim()) {
+    return null;
+  }
+  return apiKey.trim();
+}
+
 function getGenAI() {
   if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && apiKey !== "MY_GEMINI_API_KEY" && apiKey !== "") {
+    const apiKey = getValidGeminiApiKey();
+    if (apiKey) {
       aiClient = new GoogleGenAI({
-        apiKey: apiKey,
+        apiKey,
         httpOptions: {
           headers: {
             "User-Agent": "aistudio-build",
@@ -32,11 +42,31 @@ function getGenAI() {
   return aiClient;
 }
 
+// speechMetadata and speechConfig require v1beta
+function getTtsGenAI() {
+  if (!ttsAiClient) {
+    const apiKey = getValidGeminiApiKey();
+    if (apiKey) {
+      ttsAiClient = new GoogleGenAI({
+        apiKey,
+        apiVersion: "v1beta",
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+    }
+  }
+  return ttsAiClient;
+}
+
 // 1. Health check
 app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
     hasApiKey: !!process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY",
+    hasWeatherApiKey: !!process.env.WEATHER_API_KEY && process.env.WEATHER_API_KEY.trim() !== "",
   });
 });
 
@@ -213,173 +243,1380 @@ Provide your response strictly in the following JSON format. Do not wrap it in m
   }
 });
 
-// 3. Regional Climate Forecast Endpoint using Gemini Search Grounding
+// Helper: sanitize user-supplied query text
+function sanitizeLocationQuery(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\r\n\t\0<>]/g, " ").trim();
+  if (!cleaned || cleaned.length > 80) return null;
+  return cleaned;
+}
+
+function normalizeWeatherIconUrl(iconUrl: unknown): string {
+  if (typeof iconUrl !== "string" || !iconUrl.trim()) return "";
+  const trimmed = iconUrl.trim();
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  if (trimmed.startsWith("https://")) return trimmed;
+  if (trimmed.startsWith("http://")) return trimmed.replace("http://", "https://");
+  return "";
+}
+
+function formatDayLabels(dateStr: string, index: number) {
+  const parsed = new Date(`${dateStr}T12:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) {
+    return { dayName: `Day ${index + 1}`, formattedDate: dateStr };
+  }
+  const weekday = parsed.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
+  const shortDate = parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return {
+    dayName: index === 0 ? `Today (${weekday})` : weekday,
+    formattedDate: shortDate,
+  };
+}
+
+function evaluateDayAgronomy(day: {
+  totalprecip_mm: number;
+  daily_chance_of_rain: number;
+  avghumidity: number;
+  maxwind_kph: number;
+  maxtemp_c: number;
+  mintemp_c: number;
+}, cropName: string) {
+  const rain = Number(day.totalprecip_mm ?? 0);
+  const rainChance = Number(day.daily_chance_of_rain ?? 0);
+  const humidity = Number(day.avghumidity ?? 0);
+  const wind = Number(day.maxwind_kph ?? 0);
+  const tMax = Number(day.maxtemp_c ?? 0);
+  const tMin = Number(day.mintemp_c ?? 0);
+
+  if (rain >= 20 || wind >= 40) {
+    return {
+      harvestSuitability: "DO_NOT_HARVEST" as const,
+      riskNote:
+        rain >= 20
+          ? `Heavy precipitation (${rain.toFixed(1)} mm) risks waterlogging and wet-grain spoilage for ${cropName}. Pause harvesting.`
+          : `Strong winds (${wind.toFixed(0)} km/h) create lodging and transport hazards for ${cropName}.`,
+    };
+  }
+
+  if (rain >= 7 || rainChance >= 65 || humidity >= 90) {
+    return {
+      harvestSuitability: "RISKY" as const,
+      riskNote: `Elevated rain probability (${rainChance}%) and ${humidity}% humidity can slow sun-drying and raise fungal pressure on ${cropName}.`,
+    };
+  }
+
+  if (rain >= 1.5 || humidity >= 82 || tMax >= 37 || tMin <= 5) {
+    return {
+      harvestSuitability: "FAIR" as const,
+      riskNote:
+        tMax >= 37
+          ? `High afternoon heat (${tMax.toFixed(1)}°C). Harvest ${cropName} early morning (6–10 AM) and shade produce quickly.`
+          : tMin <= 5
+          ? `Chilly temperatures (${tMin.toFixed(1)}°C). Harvest after morning dew/frost clears.`
+          : `Workable window for ${cropName}; monitor cloud cover and keep tarpaulins ready for light showers.`,
+    };
+  }
+
+  return {
+    harvestSuitability: "EXCELLENT" as const,
+    riskNote: `Dry conditions (${rain.toFixed(1)} mm rain, ${humidity}% RH) provide an optimal window for harvesting and curing ${cropName}.`,
+  };
+}
+
+function mapWeatherApiAlertType(eventText: string): "HEAVY_MONSOON" | "HIGH_HEAT" | "FROST_COLD" | "HIGH_HUMIDITY_BLIGHT" | "CYCLONE_WIND" {
+  const lower = eventText.toLowerCase();
+  if (lower.includes("wind") || lower.includes("gale") || lower.includes("cyclone") || lower.includes("storm")) {
+    return "CYCLONE_WIND";
+  }
+  if (lower.includes("heat") || lower.includes("hot") || lower.includes("drought")) {
+    return "HIGH_HEAT";
+  }
+  if (lower.includes("cold") || lower.includes("frost") || lower.includes("freeze") || lower.includes("ice") || lower.includes("snow")) {
+    return "FROST_COLD";
+  }
+  if (lower.includes("fog") || lower.includes("humid") || lower.includes("blight")) {
+    return "HIGH_HUMIDITY_BLIGHT";
+  }
+  return "HEAVY_MONSOON";
+}
+
+function mapWeatherApiSeverity(severityText: string): "Alert" | "Warning" | "Watch" {
+  const lower = (severityText || "").toLowerCase();
+  if (lower.includes("extreme") || lower.includes("severe") || lower.includes("alert")) return "Alert";
+  if (lower.includes("moderate") || lower.includes("warning")) return "Warning";
+  return "Watch";
+}
+
+function wmoCodeToCondition(code: number): string {
+  if (code === 0) return "Clear Sky";
+  if (code === 1) return "Mainly Clear";
+  if (code === 2) return "Partly Cloudy";
+  if (code === 3) return "Overcast";
+  if (code === 45 || code === 48) return "Fog";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if (code >= 61 && code <= 65) return "Rain";
+  if (code >= 66 && code <= 67) return "Freezing Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 80 && code <= 82) return "Rain Showers";
+  if (code >= 85 && code <= 86) return "Snow Showers";
+  if (code >= 95) return "Thunderstorm";
+  return "Partly Cloudy";
+}
+
+function windDegToCompass(deg: number): string {
+  const dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+  const idx = Math.round(((deg % 360) / 22.5)) % 16;
+  return dirs[idx] || "N";
+}
+
+function buildAgronomicForecastResponse(params: {
+  provider: string;
+  weatherApiConfigured: boolean;
+  query: string;
+  cropName: string;
+  location: {
+    name: string;
+    region: string;
+    country: string;
+    localtime: string;
+    lat: number | null;
+    lon: number | null;
+    tzId: string;
+  };
+  current: {
+    tempC: number;
+    feelsLikeC: number;
+    conditionText: string;
+    conditionIcon: string;
+    humidity: number;
+    windKph: number;
+    windDir: string;
+    precipMm: number;
+    cloud: number;
+    uv: number;
+    lastUpdated: string;
+  };
+  mappedDays: Array<{
+    dayName: string;
+    dateStr: string;
+    isoDate: string;
+    tempMax: number;
+    tempMin: number;
+    avgTemp: number;
+    condition: string;
+    conditionIcon: string;
+    rainfallMm: number;
+    rainChancePct: number;
+    humidityPct: number;
+    windSpeedKmh: number;
+    uvIndex: number;
+    sunrise: string;
+    sunset: string;
+    harvestSuitability: "EXCELLENT" | "FAIR" | "RISKY" | "DO_NOT_HARVEST";
+    riskNote: string;
+  }>;
+  rawAlerts: any[];
+  groundingSources: Array<{ title: string; uri: string }>;
+  updatedLabel: string;
+}) {
+  const { provider, weatherApiConfigured, query, cropName, location, current, mappedDays, rawAlerts, groundingSources, updatedLabel } = params;
+
+  const activeWarnings: any[] = rawAlerts.slice(0, 4).map((alertItem: any) => ({
+    type: mapWeatherApiAlertType(`${alertItem.event || ""} ${alertItem.headline || ""}`),
+    severity: mapWeatherApiSeverity(alertItem.severity || alertItem.msgtype || ""),
+    title: alertItem.headline || alertItem.event || "Official Weather Alert",
+    description: alertItem.desc || `${alertItem.areas ? `Areas: ${alertItem.areas}. ` : ""}Effective ${alertItem.effective || "now"} until ${alertItem.expires || "further notice"}.`,
+    affectedHarvestImpact: `Active meteorological alert may disrupt fieldwork, storage drying, or transport for ${cropName}.`,
+    mitigationAdvice: alertItem.instruction || "Secure harvested batches under waterproof cover and pause open-field work during peak alert hours.",
+    isOfficialAlert: true,
+    sourceEvent: alertItem.event || "",
+  }));
+
+  const maxRainDay = mappedDays.length > 0 ? mappedDays.reduce((max, d) => (d.rainfallMm > max.rainfallMm ? d : max), mappedDays[0]) : null;
+  const maxTempDay = mappedDays.length > 0 ? mappedDays.reduce((max, d) => (d.tempMax > max.tempMax ? d : max), mappedDays[0]) : null;
+  const minTempDay = mappedDays.length > 0 ? mappedDays.reduce((min, d) => (d.tempMin < min.tempMin ? d : min), mappedDays[0]) : null;
+  const maxHumidityDay = mappedDays.length > 0 ? mappedDays.reduce((max, d) => (d.humidityPct > max.humidityPct ? d : max), mappedDays[0]) : null;
+  const maxWindDay = mappedDays.length > 0 ? mappedDays.reduce((max, d) => (d.windSpeedKmh > max.windSpeedKmh ? d : max), mappedDays[0]) : null;
+
+  if (maxRainDay && maxRainDay.rainfallMm >= 10) {
+    activeWarnings.push({
+      type: "HEAVY_MONSOON",
+      severity: maxRainDay.rainfallMm >= 25 ? "Alert" : "Warning",
+      title: `Significant Rainfall Expected (${maxRainDay.rainfallMm} mm on ${maxRainDay.dayName})`,
+      description: `Forecast shows ${maxRainDay.rainfallMm} mm precipitation with ${maxRainDay.rainChancePct}% rain probability on ${maxRainDay.dayName} (${maxRainDay.dateStr}).`,
+      affectedHarvestImpact: `High surface moisture increases post-harvest rot and drying delays for ${cropName}.`,
+      mitigationAdvice: "Prioritize harvesting dry windows beforehand and verify field drainage channels are unobstructed.",
+    });
+  }
+
+  if (maxTempDay && maxTempDay.tempMax >= 36) {
+    activeWarnings.push({
+      type: "HIGH_HEAT",
+      severity: maxTempDay.tempMax >= 39 ? "Alert" : "Warning",
+      title: `High Heat Stress (${maxTempDay.tempMax}°C Peak)`,
+      description: `Daytime temperatures reach ${maxTempDay.tempMax}°C on ${maxTempDay.dayName}.`,
+      affectedHarvestImpact: `Intense afternoon heat accelerates moisture loss and wilting in freshly cut ${cropName}.`,
+      mitigationAdvice: "Schedule harvest between 6:00 AM and 10:00 AM and move produce into shaded ventilation quickly.",
+    });
+  }
+
+  if (minTempDay && minTempDay.tempMin <= 6) {
+    activeWarnings.push({
+      type: "FROST_COLD",
+      severity: minTempDay.tempMin <= 2 ? "Alert" : "Watch",
+      title: `Low Temperature / Cold Stress (${minTempDay.tempMin}°C Min)`,
+      description: `Overnight minimum drops to ${minTempDay.tempMin}°C on ${minTempDay.dayName} (${minTempDay.dateStr}).`,
+      affectedHarvestImpact: `Cold dew and near-frost conditions can damage tender leaves or delay morning field drying for ${cropName}.`,
+      mitigationAdvice: "Delay morning cutting until surface dew evaporates and cover sensitive seedlings overnight.",
+    });
+  }
+
+  if (maxHumidityDay && maxHumidityDay.humidityPct >= 83) {
+    activeWarnings.push({
+      type: "HIGH_HUMIDITY_BLIGHT",
+      severity: maxHumidityDay.humidityPct >= 90 ? "Warning" : "Watch",
+      title: `Elevated Humidity & Fungal Risk (${maxHumidityDay.humidityPct}% RH)`,
+      description: `Average relative humidity peaks at ${maxHumidityDay.humidityPct}% on ${maxHumidityDay.dayName}.`,
+      affectedHarvestImpact: `Sustained damp air slows natural curing and increases mold/blight pressure on ${cropName}.`,
+      mitigationAdvice: "Use elevated racks or breathable sacks for storage and avoid late-day field irrigation.",
+    });
+  }
+
+  if (maxWindDay && maxWindDay.windSpeedKmh >= 35) {
+    activeWarnings.push({
+      type: "CYCLONE_WIND",
+      severity: maxWindDay.windSpeedKmh >= 50 ? "Alert" : "Warning",
+      title: `Gusty Wind Advisory (${maxWindDay.windSpeedKmh} km/h)`,
+      description: `Maximum wind speeds of ${maxWindDay.windSpeedKmh} km/h expected on ${maxWindDay.dayName}.`,
+      affectedHarvestImpact: `Tall crops and temporary drying tarps face wind damage during peak gusts.`,
+      mitigationAdvice: "Anchor drying covers securely and clear loose field equipment before gusts arrive.",
+    });
+  }
+
+  let riskLevel: "LOW" | "MODERATE" | "HIGH" | "CRITICAL" = "LOW";
+  if (rawAlerts.some((a: any) => /extreme|severe/i.test(a.severity || "")) || mappedDays.some((d) => d.harvestSuitability === "DO_NOT_HARVEST")) {
+    riskLevel = rawAlerts.length > 0 ? "CRITICAL" : "HIGH";
+  } else if (rawAlerts.length > 0 || mappedDays.some((d) => d.harvestSuitability === "RISKY")) {
+    riskLevel = "MODERATE";
+  } else if (mappedDays.some((d) => d.harvestSuitability === "FAIR")) {
+    riskLevel = "MODERATE";
+  }
+
+  const goodDays = mappedDays.filter((d) => d.harvestSuitability === "EXCELLENT" || d.harvestSuitability === "FAIR");
+  const recommendedHarvestWindow =
+    goodDays.length > 0
+      ? goodDays.map((d) => `${d.dayName} (${d.dateStr})`).join(", ")
+      : "Hold harvest until rain/wind subsides";
+
+  const locationDisplay = [location.name, location.country].filter(Boolean).join(", ") || query;
+  const totalRain = mappedDays.reduce((sum, d) => sum + d.rainfallMm, 0);
+  const headline = `${locationDisplay}: Currently ${current.tempC}°C (${current.conditionText}), ${current.humidity}% humidity. ${mappedDays.length}-day total rainfall projected at ${totalRain.toFixed(1)} mm for ${cropName} operations.`;
+
+  return {
+    provider,
+    weatherApiConfigured,
+    location,
+    current,
+    rawAlertsCount: rawAlerts.length,
+    forecast: {
+      district: locationDisplay,
+      updatedTime: updatedLabel,
+      headline,
+      riskLevel,
+      recommendedHarvestWindow,
+      activeWarnings,
+      sevenDayForecast: mappedDays,
+    },
+    groundingSources,
+  };
+}
+
+async function fetchOpenMeteoForecast(query: string, days: number, cropName: string) {
+  const geoUrl = new URL("https://geocoding-api.open-meteo.com/v1/search");
+  geoUrl.searchParams.set("name", query);
+  geoUrl.searchParams.set("count", "1");
+  geoUrl.searchParams.set("language", "en");
+  geoUrl.searchParams.set("format", "json");
+
+  const geoRes = await fetch(geoUrl.toString(), {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  const geoJson: any = await geoRes.json().catch(() => null);
+  const place = geoJson?.results?.[0];
+
+  if (!place) {
+    const err: any = new Error(`No matching location found for "${query}".`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const meteoUrl = new URL("https://api.open-meteo.com/v1/forecast");
+  meteoUrl.searchParams.set("latitude", String(place.latitude));
+  meteoUrl.searchParams.set("longitude", String(place.longitude));
+  meteoUrl.searchParams.set(
+    "current",
+    "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,cloud_cover,wind_speed_10m,wind_direction_10m,weather_code"
+  );
+  meteoUrl.searchParams.set(
+    "daily",
+    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,relative_humidity_2m_mean,relative_humidity_2m_max,uv_index_max,sunrise,sunset"
+  );
+  meteoUrl.searchParams.set("timezone", "auto");
+  meteoUrl.searchParams.set("forecast_days", String(days));
+
+  const meteoRes = await fetch(meteoUrl.toString(), {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  const meteoJson: any = await meteoRes.json().catch(() => null);
+
+  if (!meteoRes.ok || !meteoJson?.daily?.time) {
+    throw new Error("Live Open-Meteo service unavailable.");
+  }
+
+  const cur = meteoJson.current || {};
+  const daily = meteoJson.daily || {};
+  const dates: string[] = Array.isArray(daily.time) ? daily.time : [];
+
+  const mappedDays = dates.map((isoDate: string, idx: number) => {
+    const tMax = Number(daily.temperature_2m_max?.[idx] ?? 0);
+    const tMin = Number(daily.temperature_2m_min?.[idx] ?? 0);
+    const rain = Number(daily.precipitation_sum?.[idx] ?? 0);
+    const rainChance = Number(daily.precipitation_probability_max?.[idx] ?? 0);
+    const humidityMean = Number(daily.relative_humidity_2m_mean?.[idx] ?? cur.relative_humidity_2m ?? 70);
+    const humidityMax = Number(daily.relative_humidity_2m_max?.[idx] ?? Math.max(humidityMean, Number(cur.relative_humidity_2m ?? 70)));
+    const wind = Number(daily.wind_speed_10m_max?.[idx] ?? 0);
+    const uv = Number(daily.uv_index_max?.[idx] ?? 0);
+    const wmoCode = Number(daily.weather_code?.[idx] ?? 0);
+    const { dayName, formattedDate } = formatDayLabels(isoDate, idx);
+
+    const agronomy = evaluateDayAgronomy(
+      {
+        totalprecip_mm: rain,
+        daily_chance_of_rain: rainChance,
+        avghumidity: humidityMean,
+        maxwind_kph: wind,
+        maxtemp_c: tMax,
+        mintemp_c: tMin,
+      },
+      cropName
+    );
+
+    const sunriseRaw = String(daily.sunrise?.[idx] || "");
+    const sunsetRaw = String(daily.sunset?.[idx] || "");
+
+    return {
+      dayName,
+      dateStr: formattedDate,
+      isoDate,
+      tempMax: Math.round(tMax * 10) / 10,
+      tempMin: Math.round(tMin * 10) / 10,
+      avgTemp: Math.round(((tMax + tMin) / 2) * 10) / 10,
+      condition: wmoCodeToCondition(wmoCode),
+      conditionIcon: "",
+      rainfallMm: Math.round(rain * 10) / 10,
+      rainChancePct: Math.round(rainChance),
+      humidityPct: Math.round(humidityMean),
+      humidityMaxPct: Math.round(humidityMax),
+      windSpeedKmh: Math.round(wind),
+      uvIndex: Math.round(uv * 10) / 10,
+      sunrise: sunriseRaw.includes("T") ? sunriseRaw.split("T")[1] : sunriseRaw,
+      sunset: sunsetRaw.includes("T") ? sunsetRaw.split("T")[1] : sunsetRaw,
+      harvestSuitability: agronomy.harvestSuitability,
+      riskNote: agronomy.riskNote,
+    };
+  });
+
+  const localTimeStr = String(cur.time || "").replace("T", " ");
+
+  return buildAgronomicForecastResponse({
+    provider: "open-meteo",
+    weatherApiConfigured: false,
+    query,
+    cropName,
+    location: {
+      name: place.name || query,
+      region: place.admin1 || "",
+      country: place.country || "",
+      localtime: localTimeStr,
+      lat: place.latitude ?? null,
+      lon: place.longitude ?? null,
+      tzId: meteoJson.timezone || "",
+    },
+    current: {
+      tempC: Math.round(Number(cur.temperature_2m ?? 0) * 10) / 10,
+      feelsLikeC: Math.round(Number(cur.apparent_temperature ?? cur.temperature_2m ?? 0) * 10) / 10,
+      conditionText: wmoCodeToCondition(Number(cur.weather_code ?? 0)),
+      conditionIcon: "",
+      humidity: Math.round(Number(cur.relative_humidity_2m ?? 0)),
+      windKph: Math.round(Number(cur.wind_speed_10m ?? 0)),
+      windDir: windDegToCompass(Number(cur.wind_direction_10m ?? 0)),
+      precipMm: Math.round(Number(cur.precipitation ?? 0) * 10) / 10,
+      cloud: Math.round(Number(cur.cloud_cover ?? 0)),
+      uv: Number(daily.uv_index_max?.[0] ?? 0),
+      lastUpdated: localTimeStr,
+    },
+    mappedDays,
+    rawAlerts: [],
+    groundingSources: [
+      { title: "Open-Meteo Live Meteorological API", uri: "https://open-meteo.com/" },
+      { title: "WeatherAPI.com (Configure WEATHER_API_KEY for Alerts)", uri: "https://www.weatherapi.com/" },
+    ],
+    updatedLabel: `Live Open-Meteo • ${localTimeStr || "Updated"}`,
+  });
+}
+
+async function fetchWeatherApiForecast(query: string, days: number, cropName: string) {
+  const weatherApiKey = process.env.WEATHER_API_KEY?.trim();
+  if (!weatherApiKey || weatherApiKey === "MY_WEATHER_API_KEY") {
+    return fetchOpenMeteoForecast(query, days, cropName);
+  }
+
+  const endpoint = new URL("https://api.weatherapi.com/v1/forecast.json");
+  endpoint.searchParams.set("key", weatherApiKey);
+  endpoint.searchParams.set("q", query);
+  endpoint.searchParams.set("days", String(days));
+  endpoint.searchParams.set("aqi", "no");
+  endpoint.searchParams.set("alerts", "yes");
+
+  const upstreamRes = await fetch(endpoint.toString(), {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const payload: any = await upstreamRes.json().catch(() => null);
+
+  if (!upstreamRes.ok || !payload || payload.error) {
+    const apiMsg = payload?.error?.message || `Weather service returned status ${upstreamRes.status}`;
+    const err: any = new Error(apiMsg);
+    err.statusCode = upstreamRes.status === 400 ? 400 : 502;
+    throw err;
+  }
+
+  const loc = payload.location || {};
+  const cur = payload.current || {};
+  const forecastDaysRaw: any[] = Array.isArray(payload.forecast?.forecastday) ? payload.forecast.forecastday : [];
+  const rawAlerts: any[] = Array.isArray(payload.alerts?.alert) ? payload.alerts.alert : [];
+
+  const mappedDays = forecastDaysRaw.map((fd: any, idx: number) => {
+    const dayObj = fd.day || {};
+    const { dayName, formattedDate } = formatDayLabels(fd.date || "", idx);
+    const agronomy = evaluateDayAgronomy(dayObj, cropName);
+
+    return {
+      dayName,
+      dateStr: formattedDate,
+      isoDate: fd.date || "",
+      tempMax: Math.round((Number(dayObj.maxtemp_c ?? 0)) * 10) / 10,
+      tempMin: Math.round((Number(dayObj.mintemp_c ?? 0)) * 10) / 10,
+      avgTemp: Math.round((Number(dayObj.avgtemp_c ?? 0)) * 10) / 10,
+      condition: dayObj.condition?.text || "Clear",
+      conditionIcon: normalizeWeatherIconUrl(dayObj.condition?.icon),
+      rainfallMm: Math.round((Number(dayObj.totalprecip_mm ?? 0)) * 10) / 10,
+      rainChancePct: Math.round(Number(dayObj.daily_chance_of_rain ?? 0)),
+      humidityPct: Math.round(Number(dayObj.avghumidity ?? 0)),
+      windSpeedKmh: Math.round(Number(dayObj.maxwind_kph ?? 0)),
+      uvIndex: Number(dayObj.uv ?? 0),
+      sunrise: fd.astro?.sunrise || "",
+      sunset: fd.astro?.sunset || "",
+      harvestSuitability: agronomy.harvestSuitability,
+      riskNote: agronomy.riskNote,
+    };
+  });
+
+  return buildAgronomicForecastResponse({
+    provider: "weatherapi",
+    weatherApiConfigured: true,
+    query,
+    cropName,
+    location: {
+      name: loc.name || query,
+      region: loc.region || "",
+      country: loc.country || "",
+      localtime: loc.localtime || "",
+      lat: loc.lat ?? null,
+      lon: loc.lon ?? null,
+      tzId: loc.tz_id || "",
+    },
+    current: {
+      tempC: Number(cur.temp_c ?? 0),
+      feelsLikeC: Number(cur.feelslike_c ?? cur.temp_c ?? 0),
+      conditionText: cur.condition?.text || "Clear",
+      conditionIcon: normalizeWeatherIconUrl(cur.condition?.icon),
+      humidity: Number(cur.humidity ?? 0),
+      windKph: Number(cur.wind_kph ?? 0),
+      windDir: cur.wind_dir || "",
+      precipMm: Number(cur.precip_mm ?? 0),
+      cloud: Number(cur.cloud ?? 0),
+      uv: Number(cur.uv ?? 0),
+      lastUpdated: cur.last_updated || loc.localtime || "",
+    },
+    mappedDays,
+    rawAlerts,
+    groundingSources: [
+      { title: "WeatherAPI.com Real-Time Forecast & Alerts", uri: "https://www.weatherapi.com/" },
+    ],
+    updatedLabel: `WeatherAPI Live • ${cur.last_updated || loc.localtime || "Updated"}`,
+  });
+}
+
+// 3. Regional Climate Forecast Endpoint (WeatherAPI primary, Open-Meteo live fallback)
 app.post("/api/climate-forecast", async (req, res) => {
-  const { district = "Gazipur", cropName = "Boro Rice" } = req.body;
+  const locationQuery = sanitizeLocationQuery(req.body?.district ?? req.body?.location ?? req.body?.q ?? "Gazipur");
+  const cropName = sanitizeLocationQuery(req.body?.cropName) || "Boro Rice";
+  const rawDays = Number(req.body?.days ?? 3);
+  const days = Number.isFinite(rawDays) ? Math.min(7, Math.max(1, Math.round(rawDays))) : 3;
+
+  if (!locationQuery) {
+    return res.status(400).json({ error: "Please provide a valid city or district name." });
+  }
 
   try {
-    const ai = getGenAI();
-
-    if (!ai) {
-      console.log("No valid GEMINI_API_KEY found, returning structured climate forecast fallback.");
-      throw new Error("Missing GEMINI_API_KEY");
-    }
-
-    const promptText = `
-Search the web for the latest 7-day weather forecast, seasonal climate outlook, and agricultural risk conditions for ${district} district, Bangladesh.
-We are scheduling harvest dates for ${cropName}.
-Analyze risks like heavy monsoon rains, extreme heatwaves, unseasonal frost/cold spells, high humidity late blight, or cyclonic gusts.
-
-Return your analysis strictly as a single clean JSON object (no markdown, no extra text):
-{
-  "district": "${district}",
-  "updatedTime": "Live Google Grounded Weather",
-  "headline": "A concise 2-sentence regional summary of current weather trends and 7-day agricultural outlook for ${district}",
-  "riskLevel": "LOW" or "MODERATE" or "HIGH" or "CRITICAL",
-  "recommendedHarvestWindow": "Best 2-3 day window for harvesting (e.g. Day 2 to Day 4)",
-  "activeWarnings": [
-    {
-      "type": "HEAVY_MONSOON" or "HIGH_HEAT" or "FROST_COLD" or "HIGH_HUMIDITY_BLIGHT" or "CYCLONE_WIND",
-      "severity": "Alert" or "Warning" or "Watch",
-      "title": "Title of the threat",
-      "description": "Specific weather description",
-      "affectedHarvestImpact": "How this affects scheduled harvest dates or crop loss",
-      "mitigationAdvice": "Actionable agronomic advice for farmers"
-    }
-  ],
-  "sevenDayForecast": [
-    {
-      "dayName": "Mon",
-      "dateStr": "Aug 10",
-      "tempMax": 33,
-      "tempMin": 26,
-      "condition": "Partly Cloudy" or "Heavy Monsoon Rain" or "Scattered Thunderstorms" or "High Heat" or "Mild Fog",
-      "rainfallMm": 12,
-      "humidityPct": 82,
-      "windSpeedKmh": 14,
-      "harvestSuitability": "EXCELLENT" or "FAIR" or "RISKY" or "DO_NOT_HARVEST",
-      "riskNote": "Brief harvest impact note for this day"
-    }
-  ]
-}
-Ensure there are 7 items in the sevenDayForecast array.
-`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: promptText,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-
-    const textOutput = response.text || "{}";
-    let cleanJson = textOutput.trim();
-    if (cleanJson.startsWith("```")) {
-      cleanJson = cleanJson.replace(/^```json\s*/, "").replace(/```$/, "").trim();
-    }
-
-    let forecastData = JSON.parse(cleanJson);
-
-    // Extract search grounding metadata sources
-    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    const groundingSources = groundingChunks
-      .map((chunk: any) => ({
-        title: chunk.web?.title || "Weather Grounding Source",
-        uri: chunk.web?.uri || "",
-      }))
-      .filter((s: any) => s.uri !== "");
-
-    return res.json({
-      provider: "gemini-grounded",
-      forecast: forecastData,
-      groundingSources,
-    });
+    const result = await fetchWeatherApiForecast(locationQuery, days, cropName);
+    return res.json(result);
   } catch (error: any) {
-    console.warn(`Climate Forecast Notice: Gemini API rate-limited or unavailable (${district}). Serving intelligent regional climate fallback.`);
-
-    // Provide district-specific intelligent weather dataset fallback
-    const districtLower = (district || "").toLowerCase();
-    
-    let activeWarnings = [
-      {
-        type: "HEAVY_MONSOON",
-        severity: "Warning",
-        title: "Monsoon Surge & Field Inundation Threat",
-        description: "Heavy localized rain bursts (35-50mm/day) expected over Days 4 to 6 due to active monsoon trough over central Bangladesh.",
-        affectedHarvestImpact: "Standing paddy or mature potato ridges face waterlogging risk. Harvesting after Day 3 risks high moisture grain rot.",
-        mitigationAdvice: "Accelerate harvest to Days 1-3. Clear drainage ditches immediately to prevent root asphyxiation."
-      },
-      {
-        type: "HIGH_HUMIDITY_BLIGHT",
-        severity: "Watch",
-        title: "High Humidity & Foliar Pathogen Risk",
-        description: "Night relative humidity remaining above 88% with warm daytime temperatures (33°C).",
-        affectedHarvestImpact: "Favorable conditions for fungal sheath blight in rice and early blight in vegetable patches.",
-        mitigationAdvice: "Avoid late afternoon sprinkler irrigation. Apply bio-fungicide or copper spray before Day 4 rain."
-      }
-    ];
-
-    if (districtLower.includes("bogura") || districtLower.includes("rangpur") || districtLower.includes("rajshahi")) {
-      activeWarnings = [
-        {
-          type: "HIGH_HEAT",
-          severity: "Warning",
-          title: "Extreme Heatwave & Moisture Evaporation",
-          description: "Max temperature touching 37.5°C on Days 2-3 with low soil moisture index in northern alluvial soils.",
-          affectedHarvestImpact: "Rapid grain desiccation. Harvested crops left exposed in direct sun will suffer quality downgrade.",
-          mitigationAdvice: "Perform harvest operations in early morning hours (6 AM - 10 AM). Provide shaded storage sacks immediately."
-        },
-        {
-          type: "CYCLONE_WIND",
-          severity: "Watch",
-          title: "Nor'wester Gale Wind Gusts (Kalbaishakhi)",
-          description: "Squally wind gusts up to 45 km/h predicted during late afternoon thunderstorms.",
-          affectedHarvestImpact: "High risk of crop lodging for tall unharvested Boro paddy stalks.",
-          mitigationAdvice: "Tie standing stalks into protective bundles if harvest is scheduled after Day 4."
-        }
-      ];
-    } else if (districtLower.includes("sylhet") || districtLower.includes("moulvibazar")) {
-      activeWarnings = [
-        {
-          type: "HEAVY_MONSOON",
-          severity: "Alert",
-          title: "Haor Basin Flash Flood Alert",
-          description: "Upstream mountain runoff expected to raise water levels by 0.6m in northeastern haor basins over Days 3-5.",
-          affectedHarvestImpact: "Submersion risk for low-lying Boro paddy fields.",
-          mitigationAdvice: "Engage combined harvesters immediately on Days 1-2 to complete 100% of ripe acreage."
-        }
-      ];
+    if (error?.statusCode === 400 || error?.statusCode === 404) {
+      return res.status(error.statusCode).json({
+        error: error?.message || "Location not found.",
+      });
     }
-
-    const mockSevenDays = [
-      { dayName: "Day 1 (Mon)", dateStr: "Aug 10", tempMax: 33, tempMin: 26, condition: "Partly Sunny", rainfallMm: 4, humidityPct: 75, windSpeedKmh: 12, harvestSuitability: "EXCELLENT", riskNote: "Optimal dry window for harvesting & sun-drying." },
-      { dayName: "Day 2 (Tue)", dateStr: "Aug 11", tempMax: 34, tempMin: 26, condition: "Mostly Clear", rainfallMm: 0, humidityPct: 72, windSpeedKmh: 10, harvestSuitability: "EXCELLENT", riskNote: "Ideal harvesting conditions. High solar drying index." },
-      { dayName: "Day 3 (Wed)", dateStr: "Aug 12", tempMax: 33, tempMin: 27, condition: "Passing Showers", rainfallMm: 8, humidityPct: 79, windSpeedKmh: 15, harvestSuitability: "FAIR", riskNote: "Harvest early morning before afternoon drizzle." },
-      { dayName: "Day 4 (Thu)", dateStr: "Aug 13", tempMax: 31, tempMin: 25, condition: "Heavy Rain", rainfallMm: 38, humidityPct: 89, windSpeedKmh: 22, harvestSuitability: "DO_NOT_HARVEST", riskNote: "High rain hazard. Wet grains prone to spoilage." },
-      { dayName: "Day 5 (Fri)", dateStr: "Aug 14", tempMax: 30, tempMin: 25, condition: "Monsoon Deluge", rainfallMm: 52, humidityPct: 92, windSpeedKmh: 28, harvestSuitability: "DO_NOT_HARVEST", riskNote: "Heavy inundation. Ensure field drainage channels open." },
-      { dayName: "Day 6 (Sat)", dateStr: "Aug 15", tempMax: 31, tempMin: 26, condition: "Scattered Rain", rainfallMm: 18, humidityPct: 85, windSpeedKmh: 16, harvestSuitability: "RISKY", riskNote: "Muddy terrain. Transportation of heavy yield difficult." },
-      { dayName: "Day 7 (Sun)", dateStr: "Aug 16", tempMax: 32, tempMin: 26, condition: "Partly Cloudy", rainfallMm: 6, humidityPct: 78, windSpeedKmh: 12, harvestSuitability: "FAIR", riskNote: "Conditions improving. Clear waterlogged fields." }
-    ];
-
-    return res.json({
-      provider: "intelligent-fallback",
-      forecast: {
-        district,
-        updatedTime: "BMD Meteorological Regional Radar",
-        headline: `7-day climate outlook for ${district}: Favorable dry harvesting window on Days 1-3 followed by heavy monsoon rainfall surge on Days 4-5.`,
-        riskLevel: "MODERATE",
-        recommendedHarvestWindow: "Days 1 to 3 (Mon - Wed)",
-        activeWarnings,
-        sevenDayForecast: mockSevenDays
-      },
-      groundingSources: [
-        { title: "Bangladesh Meteorological Department (BMD) Forecast", uri: "http://bmd.gov.bd" },
-        { title: "DAE Climate & Weather Advisory Service", uri: "https://dae.gov.bd" }
-      ]
+    console.warn("Weather service notice:", error?.message || "Upstream unavailable");
+    return res.status(502).json({
+      error: error?.message || "Unable to fetch live weather data right now. Please try again.",
     });
   }
 });
+
+// Optional GET proxy for direct weather queries (?q=London&days=3)
+app.get("/api/weather", async (req, res) => {
+  const locationQuery = sanitizeLocationQuery(req.query.q ?? "Dhaka");
+  const cropName = sanitizeLocationQuery(req.query.cropName) || "Boro Rice";
+  const rawDays = Number(req.query.days ?? 3);
+  const days = Number.isFinite(rawDays) ? Math.min(7, Math.max(1, Math.round(rawDays))) : 3;
+
+  if (!locationQuery) {
+    return res.status(400).json({ error: "Invalid query parameter 'q'." });
+  }
+
+  try {
+    const result = await fetchWeatherApiForecast(locationQuery, days, cropName);
+    return res.json(result);
+  } catch (error: any) {
+    const status = typeof error?.statusCode === "number" ? error.statusCode : 502;
+    return res.status(status).json({
+      error: error?.message || "Unable to fetch live weather data right now.",
+    });
+  }
+});
+
+// 4. Real Website-Grounded Agricultural Yield & Market Benchmark Endpoint
+const yieldBenchmarkCache = new Map<string, { expiresAt: number; payload: any }>();
+let geminiQuotaCooldownUntil = 0;
+
+const DEFAULT_CROP_BASELINES: Record<string, Array<{
+  year: number;
+  season: "Boro (Spring)" | "Aman (Autumn)" | "Rabi (Winter)";
+  yieldPerAcreKg: number;
+  avgPriceBdtPerKg: number;
+  weatherCondition: string;
+}>> = {
+  "High-Yield Boro Rice (BRRI-89)": [
+    { year: 2023, season: "Boro (Spring)", yieldPerAcreKg: 3150, avgPriceBdtPerKg: 32.5, weatherCondition: "Optimal Rainfall" },
+    { year: 2024, season: "Boro (Spring)", yieldPerAcreKg: 3320, avgPriceBdtPerKg: 34.0, weatherCondition: "Mild Heatwave" },
+    { year: 2025, season: "Boro (Spring)", yieldPerAcreKg: 3450, avgPriceBdtPerKg: 36.5, weatherCondition: "Balanced Monsoon" },
+  ],
+  "Cardinal Red Potatoes": [
+    { year: 2023, season: "Rabi (Winter)", yieldPerAcreKg: 8100, avgPriceBdtPerKg: 24.0, weatherCondition: "Cold Winter" },
+    { year: 2024, season: "Rabi (Winter)", yieldPerAcreKg: 8450, avgPriceBdtPerKg: 32.0, weatherCondition: "Optimal Humidity" },
+    { year: 2025, season: "Rabi (Winter)", yieldPerAcreKg: 8800, avgPriceBdtPerKg: 26.5, weatherCondition: "Cool Dry Winter" },
+  ],
+  "Winter Mustard (BARI-14)": [
+    { year: 2023, season: "Rabi (Winter)", yieldPerAcreKg: 620, avgPriceBdtPerKg: 82.0, weatherCondition: "Dry Winter" },
+    { year: 2024, season: "Rabi (Winter)", yieldPerAcreKg: 670, avgPriceBdtPerKg: 86.0, weatherCondition: "Optimal Fog" },
+    { year: 2025, season: "Rabi (Winter)", yieldPerAcreKg: 710, avgPriceBdtPerKg: 90.0, weatherCondition: "Cool Winter" },
+  ],
+  "Aman Paddy (BRRI-75)": [
+    { year: 2023, season: "Aman (Autumn)", yieldPerAcreKg: 2800, avgPriceBdtPerKg: 30.0, weatherCondition: "Monsoon Rain" },
+    { year: 2024, season: "Aman (Autumn)", yieldPerAcreKg: 2980, avgPriceBdtPerKg: 33.5, weatherCondition: "Good Drainage" },
+    { year: 2025, season: "Aman (Autumn)", yieldPerAcreKg: 3120, avgPriceBdtPerKg: 35.0, weatherCondition: "Optimal Rain" },
+  ],
+};
+
+async function fetchWorldBankAgriBenchmark() {
+  const cerealUrl = new URL("https://api.worldbank.org/v2/country/BGD/indicator/AG.YLD.CREL.KG");
+  cerealUrl.searchParams.set("format", "json");
+  cerealUrl.searchParams.set("per_page", "8");
+
+  const indexUrl = new URL("https://api.worldbank.org/v2/country/BGD/indicator/AG.PRD.CROP.XD");
+  indexUrl.searchParams.set("format", "json");
+  indexUrl.searchParams.set("per_page", "8");
+
+  const [cerealRes, indexRes] = await Promise.all([
+    fetch(cerealUrl.toString(), { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000) }),
+    fetch(indexUrl.toString(), { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000) }),
+  ]);
+
+  const cerealJson: any = await cerealRes.json().catch(() => null);
+  const indexJson: any = await indexRes.json().catch(() => null);
+
+  const cerealSeries = Array.isArray(cerealJson?.[1]) ? cerealJson[1].filter((item: any) => item?.value !== null) : [];
+  const indexSeries = Array.isArray(indexJson?.[1]) ? indexJson[1].filter((item: any) => item?.value !== null) : [];
+
+  const latestCereal = cerealSeries[0] || null;
+  const latestIndex = indexSeries[0] || null;
+
+  const yieldKgPerHa = latestCereal ? Math.round(Number(latestCereal.value)) : null;
+  const yieldKgPerAcre = yieldKgPerHa ? Math.round(yieldKgPerHa / 2.47105) : null;
+
+  return {
+    indicatorName: "Bangladesh Cereal Yield (World Bank Open Data)",
+    latestYear: latestCereal?.date || "2024",
+    yieldKgPerHa,
+    yieldKgPerAcre,
+    recentSeries: cerealSeries.slice(0, 4).map((r: any) => ({
+      year: r.date,
+      yieldKgPerHa: Math.round(Number(r.value)),
+      yieldKgPerAcre: Math.round(Number(r.value) / 2.47105),
+    })),
+    cropProductionIndex: latestIndex ? Math.round(Number(latestIndex.value) * 10) / 10 : null,
+    cropIndexYear: latestIndex?.date || null,
+    lastUpdated: cerealJson?.[0]?.lastupdated || "",
+    sourceUrl: "https://data.worldbank.org/indicator/AG.YLD.CREL.KG?locations=BD",
+  };
+}
+
+async function fetchHistoricalSeasonWeather(
+  lat: number,
+  lon: number,
+  season: "Boro (Spring)" | "Aman (Autumn)" | "Rabi (Winter)"
+): Promise<Record<number, string>> {
+  const seasonMonths =
+    season === "Aman (Autumn)"
+      ? { start: "07-01", end: "11-15" }
+      : season === "Rabi (Winter)"
+      ? { start: "11-15", end: "02-28" }
+      : { start: "01-15", end: "05-15" };
+
+  const archiveUrl = new URL("https://archive-api.open-meteo.com/v1/archive");
+  archiveUrl.searchParams.set("latitude", String(lat));
+  archiveUrl.searchParams.set("longitude", String(lon));
+  archiveUrl.searchParams.set("start_date", "2023-01-01");
+  archiveUrl.searchParams.set("end_date", "2025-12-31");
+  archiveUrl.searchParams.set("daily", "temperature_2m_mean,precipitation_sum");
+  archiveUrl.searchParams.set("timezone", "auto");
+
+  const res = await fetch(archiveUrl.toString(), {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  const json: any = await res.json().catch(() => null);
+  const times: string[] = Array.isArray(json?.daily?.time) ? json.daily.time : [];
+  const temps: Array<number | null> = Array.isArray(json?.daily?.temperature_2m_mean) ? json.daily.temperature_2m_mean : [];
+  const rains: Array<number | null> = Array.isArray(json?.daily?.precipitation_sum) ? json.daily.precipitation_sum : [];
+
+  const stats: Record<number, { tempSum: number; count: number; rainSum: number }> = {
+    2023: { tempSum: 0, count: 0, rainSum: 0 },
+    2024: { tempSum: 0, count: 0, rainSum: 0 },
+    2025: { tempSum: 0, count: 0, rainSum: 0 },
+  };
+
+  for (let i = 0; i < times.length; i++) {
+    const dateStr = times[i];
+    const year = Number(dateStr.slice(0, 4));
+    const md = dateStr.slice(5);
+    if (!stats[year]) continue;
+
+    const inSeason =
+      seasonMonths.start <= seasonMonths.end
+        ? md >= seasonMonths.start && md <= seasonMonths.end
+        : md >= seasonMonths.start || md <= seasonMonths.end;
+
+    if (!inSeason) continue;
+
+    const t = temps[i];
+    const r = rains[i];
+    if (typeof t === "number") {
+      stats[year].tempSum += t;
+      stats[year].count += 1;
+    }
+    if (typeof r === "number") {
+      stats[year].rainSum += r;
+    }
+  }
+
+  const out: Record<number, string> = {};
+  for (const yr of [2023, 2024, 2025]) {
+    const s = stats[yr];
+    if (s.count > 0) {
+      const avgT = (s.tempSum / s.count).toFixed(1);
+      const totalR = Math.round(s.rainSum);
+      out[yr] = `${avgT}°C avg • ${totalR}mm rain`;
+    }
+  }
+  return out;
+}
+
+app.post("/api/crop-yield-benchmark", async (req, res) => {
+  const crop = sanitizeLocationQuery(req.body?.crop ?? "High-Yield Boro Rice (BRRI-89)") || "High-Yield Boro Rice (BRRI-89)";
+  const district = sanitizeLocationQuery(req.body?.district ?? "Gazipur") || "Gazipur";
+  const forceRefresh = Boolean(req.body?.forceRefresh);
+  const cacheKey = `${crop}::${district}`;
+
+  const cached = yieldBenchmarkCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return res.json(cached.payload);
+  }
+
+  const rawBaselines = DEFAULT_CROP_BASELINES[crop] || DEFAULT_CROP_BASELINES["High-Yield Boro Rice (BRRI-89)"];
+  const primarySeason = rawBaselines[0]?.season || "Boro (Spring)";
+
+  // 1. Fetch World Bank Open Data + Live District Weather concurrently
+  const [wbResult, weatherResult] = await Promise.allSettled([
+    fetchWorldBankAgriBenchmark(),
+    fetchWeatherApiForecast(district, 3, crop),
+  ]);
+
+  const nationalBenchmark = wbResult.status === "fulfilled" ? wbResult.value : null;
+  const liveWeather = weatherResult.status === "fulfilled" ? weatherResult.value : null;
+
+  // 1b. Fetch real 2023-2025 historical seasonal weather from Open-Meteo Archive for this district
+  let historicalSeasonWeather: Record<number, string> = {};
+  if (typeof liveWeather?.location?.lat === "number" && typeof liveWeather?.location?.lon === "number") {
+    historicalSeasonWeather = await fetchHistoricalSeasonWeather(
+      liveWeather.location.lat,
+      liveWeather.location.lon,
+      primarySeason
+    ).catch(() => ({}));
+  }
+
+  const baselineRecords = rawBaselines.map((r) => ({
+    ...r,
+    crop,
+    weatherCondition: historicalSeasonWeather[r.year] || r.weatherCondition,
+    sourceTag: historicalSeasonWeather[r.year] || nationalBenchmark ? "Live Archive" : "Ref",
+  }));
+
+  let suggestedWeatherScenario: "OPTIMAL" | "NORMAL" | "UNSEASONAL_RAIN" | "DROUGHT" = "NORMAL";
+  let liveWeatherSummary = "";
+  if (liveWeather) {
+    const days = liveWeather.forecast?.sevenDayForecast || [];
+    const totalRain = days.reduce((s: number, d: any) => s + Number(d.rainfallMm || 0), 0);
+    const maxTemp = days.length > 0 ? Math.max(...days.map((d: any) => Number(d.tempMax || 0))) : liveWeather.current?.tempC || 28;
+    const avgHum = days.length > 0 ? days.reduce((s: number, d: any) => s + Number(d.humidityPct || 0), 0) / days.length : liveWeather.current?.humidity || 70;
+
+    if (totalRain >= 20 || avgHum >= 86) suggestedWeatherScenario = "UNSEASONAL_RAIN";
+    else if (maxTemp >= 36 && totalRain < 2) suggestedWeatherScenario = "DROUGHT";
+    else if (totalRain < 8 && maxTemp >= 20 && maxTemp <= 33) suggestedWeatherScenario = "OPTIMAL";
+    else suggestedWeatherScenario = "NORMAL";
+
+    liveWeatherSummary = `${liveWeather.forecast?.district || district}: ${liveWeather.current?.tempC}°C (${liveWeather.current?.conditionText}), ${liveWeather.current?.humidity}% RH, ${totalRain.toFixed(1)} mm 3-day rain`;
+  }
+
+  const groundingSources: Array<{ title: string; uri: string }> = [
+    {
+      title: "World Bank Open Data — Bangladesh Cereal Yield (kg/ha)",
+      uri: "https://data.worldbank.org/indicator/AG.YLD.CREL.KG?locations=BD",
+    },
+    {
+      title: "Open-Meteo Historical Weather Archive (2023–2025)",
+      uri: "https://open-meteo.com/en/docs/historical-weather-api",
+    },
+    {
+      title: "Department of Agricultural Marketing (DAM) Bangladesh",
+      uri: "https://dam.gov.bd",
+    },
+    {
+      title: "Bangladesh Bureau of Statistics (BBS) — Agriculture",
+      uri: "https://bbs.gov.bd",
+    },
+  ];
+
+  let historicalRecords = baselineRecords;
+  let webInsights: string[] = [];
+  if (nationalBenchmark?.yieldKgPerHa) {
+    webInsights.push(
+      `World Bank verified Bangladesh national cereal yield reached ${nationalBenchmark.yieldKgPerHa.toLocaleString()} kg/ha (${nationalBenchmark.yieldKgPerAcre?.toLocaleString()} kg/acre) in ${nationalBenchmark.latestYear}.`
+    );
+  }
+  if (Object.keys(historicalSeasonWeather).length > 0) {
+    webInsights.push(
+      `Open-Meteo satellite archive for ${district} (${primarySeason}) recorded ${historicalSeasonWeather[2025] || historicalSeasonWeather[2024] || ""} seasonal conditions.`
+    );
+  }
+  let provider = nationalBenchmark ? "worldbank-live" : "baseline";
+
+  // 2. Optionally enrich with Gemini Google Search Grounding if quota is available
+  const nowMs = Date.now();
+  const canTryGemini = nowMs >= geminiQuotaCooldownUntil;
+
+  if (canTryGemini) {
+    try {
+      const ai = getGenAI();
+      if (ai) {
+        const searchPrompt = `
+Search official agricultural websites (bbs.gov.bd, brri.gov.bd, bari.gov.bd, dam.gov.bd, fao.org, or World Bank) for real Bangladesh statistics on "${crop}" around ${district}, Bangladesh for years 2023, 2024, and 2025.
+Convert MT/hectare to kg/acre using 1 MT/ha = 404.686 kg/acre (note: high-yield BRRI-89 Boro rice yields ~2800-3500 kg/acre, potatoes ~7500-9200 kg/acre, BARI-14 mustard ~550-750 kg/acre, BRRI-75 Aman ~2400-3100 kg/acre).
+Also check current/recent Bangladesh wholesale or farmgate market price in BDT/kg from DAM or news reports, and seasonal weather trends in Bangladesh during 2023-2025.
+
+Return ONLY valid raw JSON (no markdown fences, no commentary):
+{
+  "records": [
+    { "year": 2023, "yieldPerAcreKg": 3150, "avgPriceBdtPerKg": 33, "weatherCondition": "Brief real weather summary (3-5 words)" },
+    { "year": 2024, "yieldPerAcreKg": 3320, "avgPriceBdtPerKg": 35, "weatherCondition": "Brief real weather summary (3-5 words)" },
+    { "year": 2025, "yieldPerAcreKg": 3440, "avgPriceBdtPerKg": 37, "weatherCondition": "Brief real weather summary (3-5 words)" }
+  ],
+  "insights": [
+    "1 concise real finding from BBS/BRRI/BARI/DAM websites about ${crop} yield or price in Bangladesh.",
+    "1 concise real seasonal agronomy or market trend tip from recent Bangladesh agricultural reports."
+  ]
+}
+`;
+        const response = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: searchPrompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        });
+
+        const rawText = (response.text || "").trim();
+        const cleanedJson = rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
+        const firstBrace = cleanedJson.indexOf("{");
+        const lastBrace = cleanedJson.lastIndexOf("}");
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+          const parsed = JSON.parse(cleanedJson.slice(firstBrace, lastBrace + 1));
+          if (Array.isArray(parsed?.records) && parsed.records.length >= 3) {
+            historicalRecords = parsed.records.slice(0, 3).map((rec: any, idx: number) => ({
+              year: Number(rec.year) || baselineRecords[idx]?.year || (2023 + idx),
+              season: baselineRecords[idx]?.season || "Boro (Spring)",
+              crop,
+              yieldPerAcreKg: Math.max(100, Math.round(Number(rec.yieldPerAcreKg) || baselineRecords[idx]?.yieldPerAcreKg || 3000)),
+              avgPriceBdtPerKg: Math.max(5, Math.round((Number(rec.avgPriceBdtPerKg) || baselineRecords[idx]?.avgPriceBdtPerKg || 35) * 10) / 10),
+              weatherCondition: String(rec.weatherCondition || baselineRecords[idx]?.weatherCondition || "Seasonal Weather").slice(0, 40),
+              sourceTag: "Web Grounded",
+            }));
+          }
+          if (Array.isArray(parsed?.insights)) {
+            webInsights = parsed.insights.filter((s: unknown) => typeof s === "string" && s.trim().length > 0).slice(0, 3);
+          }
+        }
+
+        const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+        const seenUris = new Set(groundingSources.map((s) => s.uri));
+        for (const chunk of chunks) {
+          const uri = chunk?.web?.uri;
+          const title = chunk?.web?.title;
+          if (typeof uri === "string" && uri.startsWith("http") && !seenUris.has(uri)) {
+            seenUris.add(uri);
+            groundingSources.push({
+              title: typeof title === "string" && title.trim() ? title.trim() : uri,
+              uri,
+            });
+          }
+        }
+        provider = "web-grounded";
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
+        geminiQuotaCooldownUntil = Date.now() + 30 * 60 * 1000;
+      }
+      // Serve World Bank Open Data + Open-Meteo Archive quietly without polluting server error logs
+    }
+  }
+
+  const responsePayload = {
+    provider,
+    fetchedAt: new Date().toISOString(),
+    crop,
+    district,
+    nationalBenchmark,
+    historicalRecords,
+    webInsights,
+    suggestedWeatherScenario,
+    liveWeatherSummary,
+    groundingSources: groundingSources.slice(0, 6),
+  };
+
+  yieldBenchmarkCache.set(cacheKey, {
+    expiresAt: Date.now() + 15 * 60 * 1000,
+    payload: responsePayload,
+  });
+
+  return res.json(responsePayload);
+});
+
+// 5. Real Live Bangladesh Agri News Wire Endpoint (Prothom Alo, Daily Star, Dhaka Tribune, BSS)
+const agriNewsCache = new Map<string, { expiresAt: number; payload: any }>();
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .trim();
+}
+
+function parseGoogleNewsRssItems(xml: string, fallbackSource: string) {
+  const items: Array<{ title: string; source: string; link: string; pubDate: string }> = [];
+  const itemRegex = /<item>([\s\S]*?)<\/item>/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = itemRegex.exec(xml)) !== null) {
+    const block = match[1];
+    const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
+    const linkMatch = /<link>([\s\S]*?)<\/link>/i.exec(block);
+    const pubDateMatch = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block);
+    const sourceMatch = /<source[^>]*>([\s\S]*?)<\/source>/i.exec(block);
+
+    let title = titleMatch ? decodeXmlEntities(titleMatch[1]) : "";
+    const link = linkMatch ? decodeXmlEntities(linkMatch[1]) : "";
+    const pubDateRaw = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]) : "";
+    let source = sourceMatch ? decodeXmlEntities(sourceMatch[1]) : fallbackSource;
+
+    // Strip trailing " - Source Name" from Google News titles if present
+    const lastDashIdx = title.lastIndexOf(" - ");
+    if (lastDashIdx > 15) {
+      const possibleSource = title.slice(lastDashIdx + 3).trim();
+      if (possibleSource.length <= 45) {
+        if (!sourceMatch) source = possibleSource;
+        title = title.slice(0, lastDashIdx).trim();
+      }
+    }
+
+    // Strip trailing "| Outlet" suffixes commonly appended by BSS / Daily Star Bangla
+    title = title
+      .replace(/\s*\|\s*শিরোনাম\s*\|\s*বাংলাদেশ সংবাদ সংস্থা \(বাসস\)\s*$/i, "")
+      .replace(/\s*\|\s*বিশেষ প্রতিবেদন\s*\|\s*বাংলাদেশ সংবাদ সংস্থা \(বাসস\)\s*$/i, "")
+      .replace(/\s*\|\s*বাংলাদেশ সংবাদ সংস্থা \(বাসস\)\s*$/i, "")
+      .replace(/\s*-\s*দ্য ডেইলি স্টার বাংলা\s*$/i, "")
+      .trim();
+
+    // Filter out generic homepage headlines and non-agricultural articles
+    const lowerTitle = title.toLowerCase();
+    const hasAgriKeyword =
+      /rice|paddy|agri|crop|farm|harvest|potato|onion|garlic|wheat|maize|corn|lentil|fertilizer|seed|grain|vegetable|fruit|irrigation|aman|boro|aus|jute|spices|chili|ginger|mustard|cold storage|krisak|krishi|foodgrain|mango|watermelon/i.test(
+        lowerTitle
+      ) ||
+      /কৃষি|ধান|ফসল|কৃষক|চাল|আমন|বোরো|আউশ|সবজি|আলু|পেঁয়াজ|পেঁয়াজ|রসুন|ভুট্টা|গম|সার|বীজ|খাদ্য|ফল|ব্রি|শস্য|সেচ|পাট|আম|তরমুজ|মসুর|মরিচ|আদা|সরিষা/i.test(
+        title
+      );
+
+    const isPoliticalOrCrime =
+      /কৃষক লীগ|কৃষক দল|গণঅভ্যুত্থান|হত্যা|গ্রেফতার|মামলা|firing|injured|killed|arrested/i.test(title);
+
+    if (
+      !title ||
+      !hasAgriKeyword ||
+      isPoliticalOrCrime ||
+      lowerTitle.includes("english newspaper |") ||
+      lowerTitle.includes("current & breaking news") ||
+      lowerTitle.includes("most popular english news") ||
+      !link.startsWith("http")
+    ) {
+      continue;
+    }
+
+    let shortDate = "";
+    if (pubDateRaw) {
+      const parsed = new Date(pubDateRaw);
+      if (!Number.isNaN(parsed.getTime())) {
+        shortDate = parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+      }
+    }
+
+    items.push({
+      title,
+      source: source || fallbackSource,
+      link,
+      pubDate: shortDate,
+    });
+  }
+  return items;
+}
+
+async function fetchOutletRssFeed(query: string, sourceLabel: string, lang: "EN" | "BN") {
+  const url = new URL("https://news.google.com/rss/search");
+  url.searchParams.set("q", query);
+  url.searchParams.set("hl", lang === "BN" ? "bn" : "en");
+  url.searchParams.set("gl", "BD");
+  url.searchParams.set("ceid", lang === "BN" ? "BD:bn" : "BD:en");
+
+  const res = await fetch(url.toString(), {
+    headers: { Accept: "application/rss+xml, application/xml, text/xml" },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) return [];
+  const xml = await res.text();
+  return parseGoogleNewsRssItems(xml, sourceLabel).slice(0, 4);
+}
+
+app.get("/api/agri-news-wire", async (req, res) => {
+  const langParam = String(req.query.lang || "EN").toUpperCase() === "BN" ? "BN" : "EN";
+  const cached = agriNewsCache.get(langParam);
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.json(cached.payload);
+  }
+
+  const queries =
+    langParam === "BN"
+      ? [
+          { q: "(intitle:কৃষি OR intitle:ধান OR intitle:ফসল OR intitle:কৃষক OR intitle:বোরো OR intitle:আমন) site:prothomalo.com", source: "প্রথম আলো" },
+          { q: "(intitle:কৃষি OR intitle:ধান OR intitle:ফসল OR intitle:কৃষক OR intitle:বোরো OR intitle:আমন) site:bssnews.net", source: "বাসস (BSS)" },
+          { q: "(intitle:কৃষি OR intitle:ধান OR intitle:ফসল OR intitle:কৃষক OR intitle:বোরো OR intitle:আমন) site:bangla.thedailystar.net", source: "দ্য ডেইলি স্টার" },
+          { q: "(intitle:কৃষি OR intitle:ধান OR intitle:ফসল OR intitle:কৃষক OR intitle:বোরো OR intitle:আমন) site:dhakatribune.com", source: "ঢাকা ট্রিবিউন" },
+        ]
+      : [
+          { q: "(intitle:agriculture OR intitle:rice OR intitle:crop OR intitle:farmer OR intitle:paddy OR intitle:harvest) site:prothomalo.com", source: "Prothom Alo" },
+          { q: "(intitle:agriculture OR intitle:rice OR intitle:crop OR intitle:farmer OR intitle:paddy OR intitle:harvest) site:thedailystar.net", source: "The Daily Star" },
+          { q: "(intitle:agriculture OR intitle:rice OR intitle:crop OR intitle:farmer OR intitle:paddy OR intitle:harvest) site:dhakatribune.com", source: "Dhaka Tribune" },
+          { q: "(intitle:agriculture OR intitle:rice OR intitle:crop OR intitle:farmer OR intitle:paddy OR intitle:harvest) site:bssnews.net", source: "BSS News" },
+        ];
+
+  const [outletResults, dhakaWeatherResult] = await Promise.all([
+    Promise.allSettled(queries.map((item) => fetchOutletRssFeed(item.q, item.source, langParam))),
+    fetchWeatherApiForecast("Dhaka", 1, "Boro Rice").catch(() => null),
+  ]);
+
+  // Interleave headlines round-robin across Prothom Alo, Daily Star, Dhaka Tribune, BSS
+  const perOutlet = outletResults.map((r) => (r.status === "fulfilled" ? r.value : []));
+  const interleaved: Array<{ title: string; source: string; link: string; pubDate: string }> = [];
+  const seenTitles = new Set<string>();
+  const maxPerOutlet = Math.max(...perOutlet.map((arr) => arr.length), 0);
+
+  for (let i = 0; i < maxPerOutlet; i++) {
+    for (const list of perOutlet) {
+      const item = list[i];
+      if (item && !seenTitles.has(item.title)) {
+        seenTitles.add(item.title);
+        interleaved.push(item);
+      }
+    }
+  }
+
+  const liveWeatherPill = dhakaWeatherResult?.current
+    ? `Dhaka ${dhakaWeatherResult.current.tempC}°C (${dhakaWeatherResult.current.conditionText}) • ${dhakaWeatherResult.current.humidity}% RH`
+    : null;
+
+  const payload = {
+    lang: langParam,
+    fetchedAt: new Date().toISOString(),
+    liveWeatherPill,
+    articles: interleaved.slice(0, 12),
+  };
+
+  agriNewsCache.set(langParam, {
+    expiresAt: Date.now() + 20 * 60 * 1000,
+    payload,
+  });
+
+  return res.json(payload);
+});
+
+// 6. Producer Portal — Gemini Bangla Agricultural Advisor (Chat, Audio Transcribe, TTS)
+function parseGeminiHttpError(err: any): { status: number; message: string; code: string } {
+  const rawMessage = typeof err?.message === "string" ? err.message : String(err || "");
+  const statusFromErr = Number(err?.status || err?.code || 0);
+
+  if (
+    statusFromErr === 403 ||
+    rawMessage.includes("PERMISSION_DENIED") ||
+    rawMessage.includes("API_KEY_INVALID") ||
+    rawMessage.includes("API key not valid")
+  ) {
+    return {
+      status: statusFromErr === 403 ? 403 : 400,
+      code: "INVALID_OR_DENIED_KEY",
+      message:
+        "Gemini API key is invalid or lacks permission. Please verify your GEMINI_API_KEY in the Settings > Secrets panel.",
+    };
+  }
+
+  if (statusFromErr === 429 || rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("quota")) {
+    return {
+      status: 429,
+      code: "QUOTA_EXCEEDED",
+      message:
+        "Gemini API quota limit reached right now. Please wait briefly or select a billing-enabled API key in Settings > Secrets.",
+    };
+  }
+
+  if (statusFromErr === 404 || rawMessage.includes("NOT_FOUND")) {
+    return {
+      status: 404,
+      code: "MODEL_NOT_FOUND",
+      message: "Requested Gemini model could not be reached right now.",
+    };
+  }
+
+  return {
+    status: statusFromErr >= 400 && statusFromErr < 600 ? statusFromErr : 500,
+    code: "GEMINI_UPSTREAM_ERROR",
+    message: rawMessage || "Failed to connect to Gemini service.",
+  };
+}
+
+async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    const status = Number(err?.status || 0);
+    if (status >= 500 || status === 503 || status === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      return await fn();
+    }
+    throw err;
+  }
+}
+
+app.post("/api/producer-gemini-chat", async (req, res) => {
+  const ai = getGenAI();
+  if (!ai) {
+    return res.status(503).json({
+      code: "MISSING_API_KEY",
+      error: "GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.",
+    });
+  }
+
+  const { message, history, farmerContext, imageBase64, imageMimeType } = req.body || {};
+  const cleanMessage = typeof message === "string" ? message.trim().slice(0, 2000) : "";
+
+  if (!cleanMessage && !imageBase64) {
+    return res.status(400).json({ error: "Please enter a question or attach a crop photo." });
+  }
+
+  const safeFarmerName = typeof farmerContext?.name === "string" ? farmerContext.name.slice(0, 80) : "কৃষক ভাই/বোন";
+  const safeDistrict = typeof farmerContext?.district === "string" ? farmerContext.district.slice(0, 80) : "বাংলাদেশ";
+  const safeFarmSize = Number(farmerContext?.farmSizeAcres || 0);
+  const safeCrops = Array.isArray(farmerContext?.activeCrops)
+    ? farmerContext.activeCrops.filter((c: unknown) => typeof c === "string").slice(0, 8).join(", ")
+    : "ধান ও মৌসুমি ফসল";
+
+  const systemInstruction = `তুমি 'স্মার্টফার্মার জেমিনি কৃষি বন্ধু' — বাংলাদেশের ক্ষুদ্র ও প্রান্তিক কৃষকদের (Producers) জন্য অভিজ্ঞ, সহানুভূতিশীল কৃষি পরামর্শদাতা (DAE, BRRI ও BARI নির্দেশিকা অনুসরণকারী)।
+কৃষকের প্রোফাইল তথ্য:
+- নাম: ${safeFarmerName}
+- এলাকা/উপজেলা: ${safeDistrict}
+- জমির পরিমাণ: ${safeFarmSize > 0 ? `${safeFarmSize} একর` : "উল্লেখ নেই"}
+- বর্তমান/সক্রিয় ফসল: ${safeCrops || "উল্লেখ নেই"}
+
+তোমার উত্তর দেওয়ার নিয়ম:
+১. সবসময় সহজ, প্রাঞ্জল ও সম্মানজনক **বাংলা ভাষায়** উত্তর দাও (যদি কৃষক স্পষ্টভাবে ইংরেজিতে উত্তর চায় তবে ইংরেজিতে দিতে পারো, নতুবা সবসময় বাংলায়)।
+২. বাংলাদেশের স্থানীয় কৃষি একক ব্যবহার করো (যেমন: বিঘা, শতাংশ, একর, কেজি, মণ, লিটার/একর)।
+৩. পরামর্শগুলো পরিষ্কার পয়েন্ট বা ছোট ধাপে সাজিয়ে দাও যাতে কৃষক সহজে বুঝতে ও অনুসরণ করতে পারেন (সাধারণত ১৫০–২২০ শব্দের মধ্যে সংক্ষিপ্ত ও কার্যকর রাখো)।
+৪. রোগবালাই বা সারের ক্ষেত্রে প্রথমে নিরাপদ জৈব ও সুষম সার ব্যবস্থাপনার পরামর্শ দাও এবং রাসায়নিক বালাইনাশক ব্যবহারের আগে স্থানীয় উপজেলা কৃষি কর্মকর্তা (SAAO)-এর সাথে মাত্রা যাচাই করার কথা মনে করিয়ে দাও।
+৫. ফসল কাটার সময়, আবহাওয়া সতর্কতা, কোল্ড-স্টোরেজ সংরক্ষণ এবং সরাসরি পাইকারি ক্রেতার কাছে ন্যায্যমূল্যে বিক্রির কৌশল প্রয়োজনে যুক্ত করো।`;
+
+  try {
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (h: any) =>
+              h &&
+              (h.role === "user" || h.role === "model") &&
+              typeof h.text === "string" &&
+              h.text.trim().length > 0
+          )
+          .slice(-10)
+          .map((h: any) => ({
+            role: h.role as "user" | "model",
+            parts: [{ text: h.text.trim().slice(0, 2000) }],
+          }))
+      : [];
+
+    const currentParts: Array<any> = [];
+    if (
+      typeof imageBase64 === "string" &&
+      imageBase64.length > 0 &&
+      typeof imageMimeType === "string" &&
+      imageMimeType.startsWith("image/")
+    ) {
+      currentParts.push({
+        inlineData: {
+          mimeType: imageMimeType,
+          data: imageBase64,
+        },
+      });
+    }
+    currentParts.push({
+      text: cleanMessage || "এই ফসলের ছবিটি দেখে কী সমস্যা হয়েছে এবং করণীয় কী তা বাংলায় বিস্তারিত বলুন।",
+    });
+
+    const response = await withTransientRetry(() =>
+      ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: [
+          ...safeHistory,
+          {
+            role: "user",
+            parts: currentParts,
+          },
+        ],
+        config: {
+          systemInstruction,
+        },
+      })
+    );
+
+    const replyText = (response.text || "").trim();
+    if (!replyText) {
+      return res.status(502).json({
+        code: "EMPTY_RESPONSE",
+        error: "Gemini returned an empty response. Please try asking again.",
+      });
+    }
+
+    return res.json({
+      reply: replyText,
+      model: "gemini-4-hydrogen",
+    });
+  } catch (err: any) {
+    const parsed = parseGeminiHttpError(err);
+    return res.status(parsed.status).json({
+      code: parsed.code,
+      error: parsed.message,
+    });
+  }
+});
+
+app.post("/api/producer-gemini-transcribe", async (req, res) => {
+  const ai = getGenAI();
+  if (!ai) {
+    return res.status(503).json({
+      code: "MISSING_API_KEY",
+      error: "GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.",
+    });
+  }
+
+  const { audioBase64, mimeType } = req.body || {};
+  if (typeof audioBase64 !== "string" || !audioBase64.trim() || typeof mimeType !== "string") {
+    return res.status(400).json({ error: "Missing audio payload or MIME type." });
+  }
+
+  const cleanMime = mimeType.split(";")[0].trim().toLowerCase();
+  const allowedAudioMimes = new Set([
+    "audio/webm",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/wav",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/mp3",
+  ]);
+  if (!allowedAudioMimes.has(cleanMime)) {
+    return res.status(400).json({ error: `Unsupported audio format: ${cleanMime}` });
+  }
+
+  try {
+    const response = await withTransientRetry(() =>
+      ai.models.generateContent({
+        model: "gemini-3.5-transcribe",
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: cleanMime,
+                data: audioBase64,
+              },
+            },
+            {
+              text: "Transcribe this spoken Bengali (Bangla) farmer voice question accurately into Bengali script (বাংলা লিপি). Preserve agricultural crop names, fertilizers, and district names accurately. Return only the clean transcribed text without quotes or commentary.",
+            },
+          ],
+        },
+      })
+    );
+
+    const transcript = (response.text || "").trim();
+    if (!transcript) {
+      return res.status(422).json({ error: "Could not hear clear speech. Please try recording again." });
+    }
+
+    return res.json({ transcript });
+  } catch (err: any) {
+    const parsed = parseGeminiHttpError(err);
+    return res.status(parsed.status).json({
+      code: parsed.code,
+      error: parsed.message,
+    });
+  }
+});
+
+app.post("/api/producer-gemini-tts", async (req, res) => {
+  const ttsAi = getTtsGenAI();
+  if (!ttsAi) {
+    return res.status(503).json({
+      code: "MISSING_API_KEY",
+      error: "GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.",
+    });
+  }
+
+  const { text } = req.body || {};
+  const cleanText = typeof text === "string"
+    ? text.replace(/[*#_`~]/g, "").replace(/\s+/g, " ").trim().slice(0, 1100)
+    : "";
+
+  if (!cleanText) {
+    return res.status(400).json({ error: "Missing text to speak." });
+  }
+
+  try {
+    const response = await withTransientRetry(() =>
+      ttsAi.models.generateContent({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: cleanText,
+                speechMetadata: {
+                  style: "Warm, clear, respectful Bangladeshi agricultural advisor speaking natural Bengali",
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Kore" },
+            },
+          },
+        },
+      })
+    );
+
+    const audioPart = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    if (!audioPart?.data) {
+      return res.status(502).json({
+        code: "TTS_EMPTY",
+        error: "Gemini TTS did not return audio data.",
+      });
+    }
+
+    return res.json({
+      audioBase64: audioPart.data,
+      mimeType: audioPart.mimeType || "audio/wav",
+    });
+  } catch (err: any) {
+    const parsed = parseGeminiHttpError(err);
+    return res.status(parsed.status).json({
+      code: parsed.code,
+      error: parsed.message,
+    });
+  }
+});
+
 
 // Serve frontend build assets
 async function startServer() {

@@ -62,6 +62,7 @@ import { OpeningLandingPage } from "./components/OpeningLandingPage";
 import { HarvestNotificationCenter } from "./components/HarvestNotificationCenter";
 import { FarmerYieldHistoryChart } from "./components/FarmerYieldHistoryChart";
 import { NationalAgriIntelligence } from "./components/NationalAgriIntelligence";
+import { ProducerGeminiBanglaAdvisor } from "./components/ProducerGeminiBanglaAdvisor";
 import { SixMonthForecastItem } from "./data/agriIntelligenceData";
 import {
   BrowserNotificationPermission,
@@ -87,8 +88,18 @@ export default function App() {
   });
 
   const [activeMainTab, setActiveMainTab] = useState<"HOME" | "AGRI_DATA" | "DEMAND_FORECAST" | "DASHBOARD" | "STORE" | "COMMUNITY" | "ABOUT_US">("HOME");
-  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState(() =>
+    typeof window !== "undefined" && window.location.pathname === "/login"
+  );
   const [loginModalDefaultRole, setLoginModalDefaultRole] = useState<"PRODUCER" | "BUYER" | "OFFICER" | "AGENT">("PRODUCER");
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setIsLoginModalOpen(window.location.pathname === "/login");
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
 
   // --- Persistent State ---
   const [users, setUsers] = useState<User[]>(() => {
@@ -1230,7 +1241,17 @@ export default function App() {
     else if (role === "OFFICER" || role === "DOCTOR" || role === "AGRI_OFFICER") setLoginModalDefaultRole("OFFICER");
     else if (role === "AGENT") setLoginModalDefaultRole("AGENT");
     else setLoginModalDefaultRole("PRODUCER");
+    if (typeof window !== "undefined" && window.location.pathname !== "/login") {
+      window.history.pushState({ route: "login" }, "", "/login");
+    }
     setIsLoginModalOpen(true);
+  };
+
+  const handleCloseLoginPage = () => {
+    if (typeof window !== "undefined" && window.location.pathname === "/login") {
+      window.history.pushState({ route: "home" }, "", "/");
+    }
+    setIsLoginModalOpen(false);
   };
 
   const handleModalLoginSuccess = (authenticatedUser: User) => {
@@ -1238,6 +1259,10 @@ export default function App() {
     setIsLoggedIn(true);
     localStorage.setItem("sf_is_logged_in", "true");
     localStorage.setItem("sf_active_user", JSON.stringify(authenticatedUser));
+    if (typeof window !== "undefined" && window.location.pathname === "/login") {
+      window.history.pushState({ route: "dashboard" }, "", "/");
+    }
+    setIsLoginModalOpen(false);
     setActiveMainTab("DASHBOARD");
     addLog(`Unified 4-Role Terminal: '${authenticatedUser.name}' (${authenticatedUser.role}) authenticated successfully.`);
     triggerNotificationToast(`✓ Access Granted: Welcome back, ${authenticatedUser.name}!`);
@@ -1252,6 +1277,47 @@ export default function App() {
     addLog(`Opening Gateway: Authenticated as '${user.name}' (${user.role}).`);
     triggerNotificationToast(`✓ Logged in as ${user.name}`);
   };
+
+  if (isLoginModalOpen) {
+    return (
+      <>
+        <UnifiedLoginModal
+          isOpen={true}
+          onClose={handleCloseLoginPage}
+          onLoginSuccess={handleModalLoginSuccess}
+          users={users}
+          lang={lang}
+          defaultRole={loginModalDefaultRole}
+          onToggleLang={() => {
+            const nextLang = lang === "EN" ? "BN" : "EN";
+            setLang(nextLang);
+            triggerNotificationToast(nextLang === "BN" ? "🌐 ভাষা পরিবর্তন: বাংলা" : "🌐 Language: English");
+          }}
+        />
+        {showNotificationAlert && (
+          <div
+            id="local-notification-toast"
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 right-5 z-50 max-w-md bg-[#1A2A1A] text-white px-4 py-3.5 rounded-2xl shadow-xl border border-amber-400/40 flex items-start gap-3 animate-fade-in-up"
+          >
+            <div className="p-1.5 rounded-xl bg-[#F97316] text-white shrink-0 mt-0.5">
+              <Bell className="w-4 h-4" />
+            </div>
+            <p className="text-xs font-bold leading-relaxed flex-1">{notificationAlertMessage}</p>
+            <button
+              type="button"
+              onClick={() => setShowNotificationAlert(false)}
+              className="text-white/60 hover:text-white text-xs font-bold px-1 cursor-pointer"
+              aria-label="Close notification"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
 
   return (
     <div id="smart-farmer-root" className={`min-h-screen font-sans selection:bg-[#2D4F1E]/20 transition-colors duration-300 ${
@@ -1521,19 +1587,9 @@ export default function App() {
                 <Info className="w-4 h-4 text-emerald-500" />
                 <span>{getTranslation(lang, 'navAbout')}</span>
               </button>
-
-              <button
-                id="nav-top-login-btn"
-                onClick={() => handleOpenLoginModal()}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-black text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 shadow-sm cursor-pointer transition-all ml-auto md:ml-0"
-                title="Open 4-Role Login Portal"
-              >
-                <span>🔑</span>
-                <span>{getTranslation(lang, 'loginBtn')}</span>
-              </button>
             </div>
 
-            {/* Right Side: Language & Theme Switcher */}
+            {/* Right Side: Language, Theme Switcher & Top-Right Login */}
             <div className="flex items-center gap-2 shrink-0">
               
               {/* Language Switcher Button */}
@@ -1564,6 +1620,17 @@ export default function App() {
                 {theme === "DARK" && <Moon className="w-4 h-4 text-indigo-400" />}
                 {theme === "EARTH" && <Leaf className="w-4 h-4 text-emerald-600" />}
                 <span className="capitalize">{theme} Theme</span>
+              </button>
+
+              {/* Top-Right Login Button */}
+              <button
+                id="nav-top-login-btn"
+                onClick={() => handleOpenLoginModal()}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-2xl text-xs font-black text-white bg-gradient-to-r from-amber-500 to-[#F97316] hover:from-amber-600 hover:to-orange-600 border border-amber-400/40 shadow-sm cursor-pointer transition-all"
+                title="Open 4-Role Login Portal"
+              >
+                <span>🔑</span>
+                <span>{getTranslation(lang, 'loginBtn')}</span>
               </button>
 
             </div>
@@ -1726,6 +1793,20 @@ export default function App() {
                   <p className="text-sm text-gray-500 max-w-xl leading-relaxed font-medium">
                     Welcome to your agricultural portal. From here, list crop capacities directly to bulk corporate buyers, bypass middleman fees, and utilize live Gemini diagnostics to detect crop blights.
                   </p>
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => document.getElementById("gemini-bangla-advisor")?.scrollIntoView({ behavior: "smooth" })}
+                      className="inline-flex items-center gap-2 bg-[#2D4F1E] hover:bg-[#1E3A14] text-white text-xs font-extrabold px-4 py-2 rounded-xl shadow-sm transition-all cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      <span>
+                        {lang === "BN"
+                          ? "জেমিনি বাংলা কৃষি বন্ধুর সাথে কথা বলুন"
+                          : "Talk to Gemini in Bangla (বাংলা পরামর্শ)"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Farmer Level & Trust Metrics */}
@@ -1815,10 +1896,24 @@ export default function App() {
               onRunManualCheck={() => evaluateAndNotifyHarvests(true)}
             />
 
-            {/* -- SEARCH GROUNDED REGIONAL CLIMATE FORECAST & HARVEST WARNINGS -- */}
+            {/* -- PRODUCER GEMINI BANGLA VOICE & TEXT AGRICULTURAL ADVISOR -- */}
+            <div className="animate-fade-in-up animation-delay-100">
+              <ProducerGeminiBanglaAdvisor
+                farmerId={activeUser.user_id}
+                farmerName={activeUser.name}
+                district={activeUser.upazila_district}
+                farmerProfile={getFarmerProfile(activeUser.user_id)}
+                cropBatches={cropBatches}
+                lang={lang}
+                addLog={addLog}
+              />
+            </div>
+
+            {/* -- LIVE WEATHERAPI REGIONAL CLIMATE FORECAST & HARVEST WARNINGS -- */}
             <div className="animate-fade-in-up animation-delay-100">
               <RegionalClimateForecast
                 farmerProfile={getFarmerProfile(activeUser.user_id)}
+                defaultDistrict={activeUser.upazila_district}
                 farmerName={activeUser.name}
                 lang={lang}
                 triggerNotificationToast={triggerNotificationToast}
@@ -1826,10 +1921,11 @@ export default function App() {
               />
             </div>
 
-            {/* -- HISTORICAL YIELD ANALYSIS & SEASONAL HARVEST PROJECTION ENGINE -- */}
+            {/* -- LIVE WEB-GROUNDED YIELD ANALYSIS & SEASONAL HARVEST PROJECTION ENGINE -- */}
             <div className="animate-fade-in-up animation-delay-200">
               <HarvestYieldProjection
                 farmerProfile={getFarmerProfile(activeUser.user_id)}
+                district={activeUser.upazila_district}
                 farmerName={activeUser.name}
                 lang={lang}
                 triggerNotificationToast={triggerNotificationToast}
@@ -3359,16 +3455,6 @@ export default function App() {
           </button>
         </div>
       )}
-
-      {/* --- UNIFIED 4-ROLE LOGIN PORTAL MODAL --- */}
-      <UnifiedLoginModal
-        isOpen={isLoginModalOpen}
-        onClose={() => setIsLoginModalOpen(false)}
-        onLoginSuccess={handleModalLoginSuccess}
-        users={users}
-        lang={lang}
-        defaultRole={loginModalDefaultRole}
-      />
 
     </div>
   );
