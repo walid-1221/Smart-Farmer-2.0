@@ -531,20 +531,91 @@ function buildAgronomicForecastResponse(params: {
   };
 }
 
-async function fetchOpenMeteoForecast(query: string, days: number, cropName: string) {
-  const geoUrl = new URL("https://geocoding-api.open-meteo.com/v1/search");
-  geoUrl.searchParams.set("name", query);
-  geoUrl.searchParams.set("count", "1");
-  geoUrl.searchParams.set("language", "en");
-  geoUrl.searchParams.set("format", "json");
+const BD_DISTRICT_COORDS: Record<string, { name: string; region: string; country: string; lat: number; lon: number; tzId: string }> = {
+  dhaka: { name: "Dhaka", region: "Dhaka Division", country: "Bangladesh", lat: 23.8103, lon: 90.4125, tzId: "Asia/Dhaka" },
+  gazipur: { name: "Gazipur", region: "Dhaka Division", country: "Bangladesh", lat: 23.9999, lon: 90.4203, tzId: "Asia/Dhaka" },
+  kaliakair: { name: "Kaliakair", region: "Dhaka Division", country: "Bangladesh", lat: 24.075, lon: 90.2167, tzId: "Asia/Dhaka" },
+  bogura: { name: "Bogura", region: "Rajshahi Division", country: "Bangladesh", lat: 24.8465, lon: 89.3773, tzId: "Asia/Dhaka" },
+  bogra: { name: "Bogura", region: "Rajshahi Division", country: "Bangladesh", lat: 24.8465, lon: 89.3773, tzId: "Asia/Dhaka" },
+  gabtali: { name: "Gabtali", region: "Rajshahi Division", country: "Bangladesh", lat: 24.878, lon: 89.445, tzId: "Asia/Dhaka" },
+  rajshahi: { name: "Rajshahi", region: "Rajshahi Division", country: "Bangladesh", lat: 24.3745, lon: 88.6042, tzId: "Asia/Dhaka" },
+  rangpur: { name: "Rangpur", region: "Rangpur Division", country: "Bangladesh", lat: 25.7439, lon: 89.2752, tzId: "Asia/Dhaka" },
+  sylhet: { name: "Sylhet", region: "Sylhet Division", country: "Bangladesh", lat: 24.8949, lon: 91.8687, tzId: "Asia/Dhaka" },
+  moulvibazar: { name: "Moulvibazar", region: "Sylhet Division", country: "Bangladesh", lat: 24.4829, lon: 91.7774, tzId: "Asia/Dhaka" },
+  khulna: { name: "Khulna", region: "Khulna Division", country: "Bangladesh", lat: 22.8456, lon: 89.5403, tzId: "Asia/Dhaka" },
+  barisal: { name: "Barishal", region: "Barishal Division", country: "Bangladesh", lat: 22.701, lon: 90.3535, tzId: "Asia/Dhaka" },
+  barishal: { name: "Barishal", region: "Barishal Division", country: "Bangladesh", lat: 22.701, lon: 90.3535, tzId: "Asia/Dhaka" },
+  jessore: { name: "Jashore", region: "Khulna Division", country: "Bangladesh", lat: 23.1664, lon: 89.2081, tzId: "Asia/Dhaka" },
+  jashore: { name: "Jashore", region: "Khulna Division", country: "Bangladesh", lat: 23.1664, lon: 89.2081, tzId: "Asia/Dhaka" },
+  chittagong: { name: "Chattogram", region: "Chattogram Division", country: "Bangladesh", lat: 22.3569, lon: 91.7832, tzId: "Asia/Dhaka" },
+  chattogram: { name: "Chattogram", region: "Chattogram Division", country: "Bangladesh", lat: 22.3569, lon: 91.7832, tzId: "Asia/Dhaka" },
+  mymensingh: { name: "Mymensingh", region: "Mymensingh Division", country: "Bangladesh", lat: 24.7471, lon: 90.4203, tzId: "Asia/Dhaka" },
+  dinajpur: { name: "Dinajpur", region: "Rangpur Division", country: "Bangladesh", lat: 25.6217, lon: 88.6354, tzId: "Asia/Dhaka" },
+  pabna: { name: "Pabna", region: "Rajshahi Division", country: "Bangladesh", lat: 24.0064, lon: 89.2372, tzId: "Asia/Dhaka" },
+  faridpur: { name: "Faridpur", region: "Dhaka Division", country: "Bangladesh", lat: 23.6071, lon: 89.8429, tzId: "Asia/Dhaka" },
+  cumilla: { name: "Cumilla", region: "Chattogram Division", country: "Bangladesh", lat: 23.4607, lon: 91.1809, tzId: "Asia/Dhaka" },
+  comilla: { name: "Cumilla", region: "Chattogram Division", country: "Bangladesh", lat: 23.4607, lon: 91.1809, tzId: "Asia/Dhaka" },
+  narsingdi: { name: "Narsingdi", region: "Dhaka Division", country: "Bangladesh", lat: 23.9229, lon: 90.7177, tzId: "Asia/Dhaka" },
+  sunamganj: { name: "Sunamganj", region: "Sylhet Division", country: "Bangladesh", lat: 25.0658, lon: 91.395, tzId: "Asia/Dhaka" },
+  thakurgaon: { name: "Thakurgaon", region: "Rangpur Division", country: "Bangladesh", lat: 26.0336, lon: 88.4616, tzId: "Asia/Dhaka" },
+  naogaon: { name: "Naogaon", region: "Rajshahi Division", country: "Bangladesh", lat: 24.8055, lon: 88.9487, tzId: "Asia/Dhaka" },
+  kushtia: { name: "Kushtia", region: "Khulna Division", country: "Bangladesh", lat: 23.9013, lon: 89.1204, tzId: "Asia/Dhaka" },
+  sirajganj: { name: "Sirajganj", region: "Rajshahi Division", country: "Bangladesh", lat: 24.4534, lon: 89.7007, tzId: "Asia/Dhaka" },
+  patuakhali: { name: "Patuakhali", region: "Barishal Division", country: "Bangladesh", lat: 22.3596, lon: 90.3298, tzId: "Asia/Dhaka" },
+};
 
-  const geoRes = await fetch(geoUrl.toString(), {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(8000),
-  });
-  const geoJson: any = await geoRes.json().catch(() => null);
-  const place = geoJson?.results?.[0];
+async function resolveOpenMeteoPlace(query: string) {
+  const candidates = Array.from(
+    new Set(
+      [query, ...query.split(",").map((s) => s.trim())]
+        .filter((s) => s.length >= 2)
+    )
+  );
+
+  for (const candidate of candidates) {
+    const mapped = BD_DISTRICT_COORDS[candidate.toLowerCase()];
+    if (mapped) {
+      return {
+        name: mapped.name,
+        admin1: mapped.region,
+        country: mapped.country,
+        latitude: mapped.lat,
+        longitude: mapped.lon,
+      };
+    }
+
+    const geoUrl = new URL("https://geocoding-api.open-meteo.com/v1/search");
+    geoUrl.searchParams.set("name", candidate);
+    geoUrl.searchParams.set("count", "1");
+    geoUrl.searchParams.set("language", "en");
+    geoUrl.searchParams.set("format", "json");
+
+    const geoRes = await fetch(geoUrl.toString(), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(7000),
+    }).catch(() => null);
+
+    if (geoRes?.ok) {
+      const geoJson: any = await geoRes.json().catch(() => null);
+      if (geoJson?.results?.[0]) {
+        const r = geoJson.results[0];
+        return {
+          name: r.name || candidate,
+          admin1: r.admin1 || "",
+          country: r.country || "",
+          latitude: Number(r.latitude),
+          longitude: Number(r.longitude),
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+async function fetchOpenMeteoForecast(query: string, days: number, cropName: string) {
+  const place = await resolveOpenMeteoPlace(query);
 
   if (!place) {
     const err: any = new Error(`No matching location found for "${query}".`);
@@ -662,106 +733,122 @@ async function fetchOpenMeteoForecast(query: string, days: number, cropName: str
     mappedDays,
     rawAlerts: [],
     groundingSources: [
-      { title: "Open-Meteo Live Meteorological API", uri: "https://open-meteo.com/" },
-      { title: "WeatherAPI.com (Configure WEATHER_API_KEY for Alerts)", uri: "https://www.weatherapi.com/" },
+      { title: "Open-Meteo Free Forecast API (No Key / Unlimited)", uri: "https://open-meteo.com/en/docs" },
+      { title: "Open-Meteo Free Geocoding API", uri: "https://open-meteo.com/en/docs/geocoding-api" },
     ],
-    updatedLabel: `Live Open-Meteo • ${localTimeStr || "Updated"}`,
+    updatedLabel: `Open-Meteo Free Live • ${localTimeStr || "Updated"}`,
   });
 }
 
-async function fetchWeatherApiForecast(query: string, days: number, cropName: string) {
-  const weatherApiKey = process.env.WEATHER_API_KEY?.trim();
-  if (!weatherApiKey || weatherApiKey === "MY_WEATHER_API_KEY") {
-    return fetchOpenMeteoForecast(query, days, cropName);
-  }
-
-  const endpoint = new URL("https://api.weatherapi.com/v1/forecast.json");
-  endpoint.searchParams.set("key", weatherApiKey);
-  endpoint.searchParams.set("q", query);
-  endpoint.searchParams.set("days", String(days));
-  endpoint.searchParams.set("aqi", "no");
-  endpoint.searchParams.set("alerts", "yes");
-
-  const upstreamRes = await fetch(endpoint.toString(), {
-    method: "GET",
+async function fetchWttrInFallback(query: string, days: number, cropName: string) {
+  const cleanCity = query.split(",")[0].trim() || "Dhaka";
+  const url = `https://wttr.in/${encodeURIComponent(cleanCity)}?format=j1`;
+  const res = await fetch(url, {
     headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(8000),
   });
-
-  const payload: any = await upstreamRes.json().catch(() => null);
-
-  if (!upstreamRes.ok || !payload || payload.error) {
-    const apiMsg = payload?.error?.message || `Weather service returned status ${upstreamRes.status}`;
-    const err: any = new Error(apiMsg);
-    err.statusCode = upstreamRes.status === 400 ? 400 : 502;
-    throw err;
+  if (!res.ok) {
+    throw new Error("Free backup weather service unavailable.");
   }
+  const data: any = await res.json();
+  const cur = data?.current_condition?.[0] || {};
+  const area = data?.nearest_area?.[0] || {};
+  const rawDays: any[] = Array.isArray(data?.weather) ? data.weather.slice(0, days) : [];
 
-  const loc = payload.location || {};
-  const cur = payload.current || {};
-  const forecastDaysRaw: any[] = Array.isArray(payload.forecast?.forecastday) ? payload.forecast.forecastday : [];
-  const rawAlerts: any[] = Array.isArray(payload.alerts?.alert) ? payload.alerts.alert : [];
-
-  const mappedDays = forecastDaysRaw.map((fd: any, idx: number) => {
-    const dayObj = fd.day || {};
-    const { dayName, formattedDate } = formatDayLabels(fd.date || "", idx);
-    const agronomy = evaluateDayAgronomy(dayObj, cropName);
-
+  const mappedDays = rawDays.map((wd: any, idx: number) => {
+    const hourly: any[] = Array.isArray(wd.hourly) ? wd.hourly : [];
+    const mid = hourly[Math.floor(hourly.length / 2)] || hourly[0] || {};
+    const tMax = Number(wd.maxtempC ?? 0);
+    const tMin = Number(wd.mintempC ?? 0);
+    const rain = hourly.reduce((sum, h) => sum + Number(h.precipMM ?? 0), 0);
+    const rainChance = Math.max(0, ...hourly.map((h) => Number(h.chanceofrain ?? 0)));
+    const humidityMean = hourly.length
+      ? Math.round(hourly.reduce((s, h) => s + Number(h.humidity ?? 70), 0) / hourly.length)
+      : 70;
+    const humidityMax = Math.max(humidityMean, ...hourly.map((h) => Number(h.humidity ?? 70)));
+    const wind = Math.max(0, ...hourly.map((h) => Number(h.windspeedKmph ?? 0)));
+    const uv = Number(wd.uvIndex ?? 0);
+    const { dayName, formattedDate } = formatDayLabels(wd.date || "", idx);
+    const agronomy = evaluateDayAgronomy(
+      {
+        totalprecip_mm: rain,
+        daily_chance_of_rain: rainChance,
+        avghumidity: humidityMean,
+        maxwind_kph: wind,
+        maxtemp_c: tMax,
+        mintemp_c: tMin,
+      },
+      cropName
+    );
     return {
       dayName,
       dateStr: formattedDate,
-      isoDate: fd.date || "",
-      tempMax: Math.round((Number(dayObj.maxtemp_c ?? 0)) * 10) / 10,
-      tempMin: Math.round((Number(dayObj.mintemp_c ?? 0)) * 10) / 10,
-      avgTemp: Math.round((Number(dayObj.avgtemp_c ?? 0)) * 10) / 10,
-      condition: dayObj.condition?.text || "Clear",
-      conditionIcon: normalizeWeatherIconUrl(dayObj.condition?.icon),
-      rainfallMm: Math.round((Number(dayObj.totalprecip_mm ?? 0)) * 10) / 10,
-      rainChancePct: Math.round(Number(dayObj.daily_chance_of_rain ?? 0)),
-      humidityPct: Math.round(Number(dayObj.avghumidity ?? 0)),
-      windSpeedKmh: Math.round(Number(dayObj.maxwind_kph ?? 0)),
-      uvIndex: Number(dayObj.uv ?? 0),
-      sunrise: fd.astro?.sunrise || "",
-      sunset: fd.astro?.sunset || "",
+      isoDate: wd.date || "",
+      tempMax: tMax,
+      tempMin: tMin,
+      avgTemp: Math.round(((tMax + tMin) / 2) * 10) / 10,
+      condition: mid?.weatherDesc?.[0]?.value || "Clear",
+      conditionIcon: "",
+      rainfallMm: Math.round(rain * 10) / 10,
+      rainChancePct: Math.round(rainChance),
+      humidityPct: humidityMean,
+      humidityMaxPct: humidityMax,
+      windSpeedKmh: Math.round(wind),
+      uvIndex: uv,
+      sunrise: wd.astronomy?.[0]?.sunrise || "",
+      sunset: wd.astronomy?.[0]?.sunset || "",
       harvestSuitability: agronomy.harvestSuitability,
       riskNote: agronomy.riskNote,
     };
   });
 
+  const locName = area?.areaName?.[0]?.value || cleanCity;
+  const locRegion = area?.region?.[0]?.value || "";
+  const locCountry = area?.country?.[0]?.value || "";
+
   return buildAgronomicForecastResponse({
-    provider: "weatherapi",
-    weatherApiConfigured: true,
+    provider: "wttr-in",
+    weatherApiConfigured: false,
     query,
     cropName,
     location: {
-      name: loc.name || query,
-      region: loc.region || "",
-      country: loc.country || "",
-      localtime: loc.localtime || "",
-      lat: loc.lat ?? null,
-      lon: loc.lon ?? null,
-      tzId: loc.tz_id || "",
+      name: locName,
+      region: locRegion,
+      country: locCountry,
+      localtime: cur.localObsDateTime || "",
+      lat: area?.latitude ? Number(area.latitude) : null,
+      lon: area?.longitude ? Number(area.longitude) : null,
+      tzId: "",
     },
     current: {
-      tempC: Number(cur.temp_c ?? 0),
-      feelsLikeC: Number(cur.feelslike_c ?? cur.temp_c ?? 0),
-      conditionText: cur.condition?.text || "Clear",
-      conditionIcon: normalizeWeatherIconUrl(cur.condition?.icon),
+      tempC: Number(cur.temp_C ?? 0),
+      feelsLikeC: Number(cur.FeelsLikeC ?? cur.temp_C ?? 0),
+      conditionText: cur.weatherDesc?.[0]?.value || "Clear",
+      conditionIcon: "",
       humidity: Number(cur.humidity ?? 0),
-      windKph: Number(cur.wind_kph ?? 0),
-      windDir: cur.wind_dir || "",
-      precipMm: Number(cur.precip_mm ?? 0),
-      cloud: Number(cur.cloud ?? 0),
-      uv: Number(cur.uv ?? 0),
-      lastUpdated: cur.last_updated || loc.localtime || "",
+      windKph: Number(cur.windspeedKmph ?? 0),
+      windDir: cur.winddir16Point || "",
+      precipMm: Number(cur.precipMM ?? 0),
+      cloud: Number(cur.cloudcover ?? 0),
+      uv: Number(cur.uvIndex ?? 0),
+      lastUpdated: cur.localObsDateTime || "",
     },
     mappedDays,
-    rawAlerts,
-    groundingSources: [
-      { title: "WeatherAPI.com Real-Time Forecast & Alerts", uri: "https://www.weatherapi.com/" },
-    ],
-    updatedLabel: `WeatherAPI Live • ${cur.last_updated || loc.localtime || "Updated"}`,
+    rawAlerts: [],
+    groundingSources: [{ title: "wttr.in Free Weather Feed", uri: "https://wttr.in/" }],
+    updatedLabel: `wttr.in Free Live • ${cur.localObsDateTime || "Updated"}`,
   });
+}
+
+async function fetchWeatherApiForecast(query: string, days: number, cropName: string) {
+  try {
+    return await fetchOpenMeteoForecast(query, days, cropName);
+  } catch (openMeteoErr: any) {
+    if (openMeteoErr?.statusCode === 404) {
+      throw openMeteoErr;
+    }
+    return await fetchWttrInFallback(query, days, cropName);
+  }
 }
 
 // 3. Regional Climate Forecast Endpoint (WeatherAPI primary, Open-Meteo live fallback)

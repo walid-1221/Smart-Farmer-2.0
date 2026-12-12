@@ -23,8 +23,7 @@ import {
   CloudLightning,
   CloudFog,
   Cloud,
-  Snowflake,
-  KeyRound
+  Snowflake
 } from 'lucide-react';
 
 interface RegionalClimateForecastProps {
@@ -133,12 +132,10 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
   const [forecastDaysCount, setForecastDaysCount] = useState<number>(3);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [needsKeyConfig, setNeedsKeyConfig] = useState<boolean>(false);
   const [forecast, setForecast] = useState<ForecastData | null>(null);
   const [currentWeather, setCurrentWeather] = useState<CurrentWeather | null>(null);
   const [locationMeta, setLocationMeta] = useState<WeatherLocation | null>(null);
   const [rawAlertsCount, setRawAlertsCount] = useState<number>(0);
-  const [weatherApiConfigured, setWeatherApiConfigured] = useState<boolean>(false);
   const [groundingSources, setGroundingSources] = useState<GroundingSource[]>([]);
   const [selectedHarvestDayIndex, setSelectedHarvestDayIndex] = useState<number>(0);
   const [activeTab, setActiveTab] = useState<'FORECAST' | 'HARVEST_IMPACT'>('FORECAST');
@@ -178,7 +175,6 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
 
     setLoading(true);
     setErrorMsg(null);
-    setNeedsKeyConfig(false);
 
     try {
       const response = await fetch('/api/climate-forecast', {
@@ -194,7 +190,6 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        setNeedsKeyConfig(!!data?.needsConfiguration);
         throw new Error(data?.error || 'Failed to fetch live weather forecast');
       }
 
@@ -202,7 +197,6 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
       setCurrentWeather(data.current || null);
       setLocationMeta(data.location || null);
       setRawAlertsCount(Number(data.rawAlertsCount ?? 0));
-      setWeatherApiConfigured(Boolean(data.weatherApiConfigured));
       setGroundingSources(data.groundingSources || []);
       setIconErrorMap({});
       setSelectedHarvestDayIndex((prev) => {
@@ -226,7 +220,7 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
   const handlePresetChange = (loc: string) => {
     setSelectedLocation(loc);
     setSearchInput(loc);
-    addLog(`Fetched live WeatherAPI forecast for ${loc}`);
+    addLog(`Fetched live Open-Meteo weather forecast for ${loc}`);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -234,7 +228,7 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
     const cleaned = searchInput.trim();
     if (!cleaned) return;
     setSelectedLocation(cleaned);
-    addLog(`Searched live WeatherAPI forecast for ${cleaned}`);
+    addLog(`Searched live Open-Meteo weather forecast for ${cleaned}`);
   };
 
   const forecastDays = forecast?.sevenDayForecast || [];
@@ -312,9 +306,9 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
         <div className="space-y-1">
           <div className="inline-flex items-center gap-1.5 bg-sky-50 text-sky-800 px-3 py-1 rounded-full text-xs font-extrabold border border-sky-200">
             <CloudSun className="w-4 h-4 text-sky-600" />
-            <span>{lang === 'BN' ? 'লাইভ ওয়েদারএপিআই আবহাওয়া ইঞ্জিন' : 'Live WeatherAPI Forecast & Alerts'}</span>
+            <span>{lang === 'BN' ? 'ওপেন-মেটিও ফ্রি লাইভ আবহাওয়া ইঞ্জিন' : 'Open-Meteo Free Live Weather'}</span>
             <span className="bg-emerald-600 text-white text-[9px] px-1.5 py-0.5 rounded-full font-mono uppercase font-black">
-              {lang === 'BN' ? 'লাইভ' : 'Real-Time'}
+              {lang === 'BN' ? 'ফ্রি লাইভ' : 'Free • Live'}
             </span>
           </div>
           <h3 className="text-xl md:text-2xl font-black text-[#1A2A1A] tracking-tight flex items-center gap-2">
@@ -394,31 +388,18 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
           <p className="text-xs font-bold text-gray-600">
             {lang === 'BN'
               ? `${selectedLocation}-এর লাইভ আবহাওয়া ও পূর্বাভাস লোড করা হচ্ছে...`
-              : `Fetching live WeatherAPI data & alerts for ${selectedLocation}...`}
+              : `Fetching live Open-Meteo weather & advisories for ${selectedLocation}...`}
           </p>
         </div>
       ) : errorMsg ? (
         <div className="p-6 rounded-2xl border border-amber-200 bg-amber-50 text-amber-950 space-y-3">
           <div className="flex items-start gap-3">
-            {needsKeyConfig ? (
-              <KeyRound className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
-            ) : (
-              <AlertTriangle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
-            )}
+            <AlertTriangle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
             <div className="space-y-1 flex-1">
               <h4 className="font-black text-sm">
-                {needsKeyConfig
-                  ? (lang === 'BN' ? 'সার্ভারে WeatherAPI কী কনফিগার করা নেই' : 'WeatherAPI Key Configuration Needed')
-                  : (lang === 'BN' ? 'লাইভ আবহাওয়া ডেটা আনা যায়নি' : 'Unable to Load Live Weather Data')}
+                {lang === 'BN' ? 'লাইভ আবহাওয়া ডেটা আনা যায়নি' : 'Unable to Load Live Weather Data'}
               </h4>
               <p className="text-xs text-amber-900 font-medium">{errorMsg}</p>
-              {needsKeyConfig && (
-                <p className="text-xs text-amber-800">
-                  {lang === 'BN'
-                    ? 'অনুগ্রহ করে AI Studio Settings → Secrets প্যানেলে WEATHER_API_KEY যোগ করুন।'
-                    : 'Please add WEATHER_API_KEY in AI Studio Settings → Secrets (or .env) and retry.'}
-                </p>
-              )}
             </div>
             <button
               onClick={() => fetchClimateForecast(selectedLocation, forecastDaysCount)}
@@ -563,7 +544,7 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
             </div>
           </div>
 
-          {/* OFFICIAL WEATHERAPI ALERTS STATUS & AGRONOMIC WARNING CARDS */}
+          {/* OFFICIAL ALERTS STATUS & AGRONOMIC WARNING CARDS */}
           {forecast.activeWarnings.length > 0 ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
@@ -577,9 +558,9 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
                 </h4>
                 {rawAlertsCount === 0 && (
                   <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
-                    ✅ {weatherApiConfigured
-                      ? (lang === 'BN' ? 'WeatherAPI: কোনো জরুরি সরকারি সংকেত নেই' : 'WeatherAPI: 0 Severe Official Alerts Active')
-                      : (lang === 'BN' ? 'লাইভ মেটিও ফিড: কোনো চরম দুর্যোগ সংকেত নেই' : 'Live Meteorological Feed: Normal Seasonal Conditions')}
+                    ✅ {lang === 'BN'
+                      ? 'লাইভ ওপেন-মেটিও ফিড: স্বাভাবিক মৌসুমি আবহাওয়া'
+                      : 'Open-Meteo Live Feed: Normal Seasonal Conditions'}
                   </span>
                 )}
               </div>
@@ -603,7 +584,7 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
                             <span className="font-extrabold text-sm block">{warn.title}</span>
                             {warn.isOfficialAlert && (
                               <span className="text-[10px] font-black uppercase text-rose-700">
-                                📡 {lang === 'BN' ? 'অফিসিয়াল ওয়েদারএপিআই সতর্কতা' : 'Official WeatherAPI Alert'}
+                                📡 {lang === 'BN' ? 'সরকারি আবহাওয়া সতর্কতা' : 'Official Weather Alert'}
                               </span>
                             )}
                           </div>
@@ -645,13 +626,9 @@ export const RegionalClimateForecast: React.FC<RegionalClimateForecastProps> = (
             <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex items-center gap-3 text-xs text-emerald-900 font-bold">
               <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
               <span>
-                {weatherApiConfigured
-                  ? (lang === 'BN'
-                    ? `✅ ${forecast.district}-এ এই মুহূর্তে WeatherAPI-তে কোনো জরুরি দুর্যোগ সতর্কতা নেই।`
-                    : `✅ WeatherAPI Live Check: No severe official alerts or extreme agricultural weather hazards active for ${forecast.district}.`)
-                  : (lang === 'BN'
-                    ? `✅ লাইভ আবহাওয়া বিশ্লেষণ: ${forecast.district}-এ এই মুহূর্তে কোনো চরম আবহাওয়াজনিত কৃষি ঝুঁকি নেই।`
-                    : `✅ Live Meteorological Forecast: No extreme agricultural weather hazards active for ${forecast.district}.`)}
+                {lang === 'BN'
+                  ? `✅ ওপেন-মেটিও লাইভ বিশ্লেষণ: ${forecast.district}-এ এই মুহূর্তে কোনো চরম আবহাওয়াজনিত কৃষি ঝুঁকি নেই।`
+                  : `✅ Open-Meteo Live Check: No extreme agricultural weather hazards active for ${forecast.district}.`}
               </span>
             </div>
           )}
